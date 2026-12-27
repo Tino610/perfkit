@@ -1,0 +1,14 @@
+.{
+    .name = .perfkit,
+    .version = "0.1.0",
+    .fingerprint = 0x13b7cbc6bae57949,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "test",
+        "README.md",
+    },
+}
