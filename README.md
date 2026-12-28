@@ -58,22 +58,25 @@ zig-out/bin/perfkit run --work-units 10000 --work-unit requests -v -- ./server
 
 ### Extended metrics (verbose mode)
 
-With `-v`, perfkit also prints additional diagnostic metrics beyond the CSV fields:
+With `-v`, perfkit also prints additional diagnostic metrics:
 
 #### CPU Scheduling
 
-- **Threads**: number of threads in the target process
+- **Threads**: number of threads in the target process (sampled during runtime)
 - **Thread CPU total**: sum of CPU time across all threads
 - **Sched**: running time, runqueue wait time, and schedule count (from `/proc/PID/schedstat`, may be unavailable depending on kernel config)
 
 #### I/O Performance
 
-- **IOPS**: read/write operations per second (derived from `syscr`/`syscw` and wall time)
+- **Syscalls/s**: read/write syscall frequency (derived from `syscr`/`syscw` and wall time)
+- **Disk I/O**: device-level statistics from `/proc/diskstats` (host-level, not per-process)
+
+> **Note**: "Syscalls/s" measures syscall frequency, NOT disk device IOPS. Use `/proc/diskstats` for true device-level I/O metrics.
 
 #### Memory
 
-- **Memory growth**: change in RSS from initial to peak sample
-- **VmSwap**: swap usage (from `/proc/PID/status`)
+- **Memory growth**: change in memory from initial to peak sample (uses PSS from `/proc/PID/smaps` for accurate shared-page attribution, falls back to RSS sum)
+- **VmSwap**: peak swap usage during runtime (from `/proc/PID/status`)
 
 ```bash
 zig-out/bin/perfkit run -v -- ./my_app
@@ -81,7 +84,7 @@ zig-out/bin/perfkit run -v -- ./my_app
 #   threads: 4
 #   thread CPU total: 0.0950 s
 #   sched: running 0.0500 s, runqueue wait 0.0010 s, sched count 150
-#   IOPS: read 40650.00/s, write 16260.00/s
+#   Syscalls/s: read 40650.00/s, write 16260.00/s
 #   memory growth: +1024 KiB
 #   VmSwap: 512 KiB
 ```
@@ -128,17 +131,27 @@ The analyzer supports median/min/max summaries, median changes, Mann–Whitney s
 
 #### Automatic bottleneck diagnosis
 
-The analyzer automatically detects performance bottlenecks and categorizes them:
+The analyzer automatically detects **suspected** performance bottlenecks with confidence levels and evidence:
 
-| Category | Detection criteria | Example suggestion |
-|----------|-------------------|-------------------|
-| **CPU Bound** | High parallelism (user/wall >= 0.8x) with high IPC (>= 1.0) | Compute-bound workload |
-| **Memory Bound** | High LLC miss rate (>= 10%) with major faults (>= 100), or high page-fault/TLB pressure | Consider THP/HugePages |
-| **I/O Bound** | Many small reads/writes (syscr/syscw >= 10K, avg < 16KB), or write amplification | Larger buffers, batching |
-| **Lock Contention** | High sys CPU share (>= 20%) | Check hot syscalls, use --strace-io |
-| **Scheduling Contention** | High involuntary context switches (>= 1000), or instructions dropped but wall unchanged | Preemption noise or CPU oversubscription |
+```
+[Automatic diagnosis hints - suspected bottlenecks with evidence]
+  * [Suspected: Lock Contention (confidence: low)]
+      Evidence: sys_pct=25.0%
+      Suggestion: high sys CPU may come from syscalls, memory management, or filesystem; use --strace-io for details
+```
 
-Diagnostics appear in the `[Automatic diagnosis hints]` section of analysis output.
+| Category | Detection criteria (multi-metric) | Confidence |
+|----------|----------------------------------|------------|
+| **CPU Bound** | user/wall >= 0.8x AND IPC >= 1.0 | high |
+| **Memory Bound** | LLC miss >= 10% AND major faults >= 100, OR high TLB pressure | high/medium |
+| **I/O Bound** | syscr/syscw >= 10K AND avg < 16KB, OR blkio delay >= 0.1s | high/medium |
+| **Lock Contention** | sys_pct >= 20% AND invol_cs >= 500 (high), or sys_pct >= 20% alone (low) | high/low |
+| **Scheduling Contention** | invol_cs >= 1000 AND user/wall < 0.5 (high), or invol_cs >= 1000 alone (medium) | high/medium |
+
+Diagnostics appear in the `[Automatic diagnosis hints]` section. Each diagnosis includes:
+- **Suspected category** with confidence level (high/medium/low)
+- **Evidence**: the metric values that triggered the diagnosis
+- **Suggestion**: optimization hint with caveats about alternative causes
 
 ## CSV format
 
@@ -155,8 +168,8 @@ In addition to the original 73 fields, the following efficiency and scheduling m
 | `sched_count` | Number of times scheduled on CPU |
 | `thread_count` | Number of threads in target process |
 | `thread_cpu_us` | Total CPU time across all threads (microseconds) |
-| `vm_swap_kb` | Swap usage in KiB |
-| `memory_growth_kb` | Memory growth from initial to peak RSS (KiB) |
+| `vm_swap_kb` | Peak swap usage during runtime (KiB) |
+| `memory_growth_kb` | Memory growth from initial to peak (uses PSS from smaps for accurate shared-page attribution) |
 
 ## Process and metric behavior
 
@@ -167,8 +180,8 @@ In addition to the original 73 fields, the following efficiency and scheduling m
 - procfs sampling covers memory, VMA, and block-I/O delay information.
 - CPU, memory, logical/physical I/O, hardware-counter, tracepoint, and strace fields are recorded when available.
 - Optional `--work-units` / `--work-unit` derive throughput, CPU-per-operation, and I/O-per-operation efficiency metrics.
-- Thread count, per-thread CPU time, scheduler runqueue wait, VmSwap, and memory growth are sampled during execution and recorded in CSV for historical analysis and A/B comparison.
-- Verbose mode additionally shows IOPS derived from syscall counts.
+- Thread count, per-thread CPU time, scheduler runqueue wait, VmSwap peak, and memory growth (PSS-based) are sampled during execution and recorded in CSV for historical analysis and A/B comparison.
+- Verbose mode shows syscalls/s (read/write syscall frequency) and device-level disk stats from `/proc/diskstats`.
 
 ## Optional tools and privileges
 
