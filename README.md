@@ -142,11 +142,11 @@ The analyzer automatically detects **suspected** performance bottlenecks with co
 
 | Category | Detection criteria (multi-metric) | Confidence |
 |----------|----------------------------------|------------|
-| **CPU Bound** | user/wall >= 0.8x AND IPC >= 1.0 | high |
-| **Memory Bound** | LLC miss >= 10% AND major faults >= 100, OR high TLB pressure | high/medium |
+| **CPU Bound** | user/wall >= 0.8x AND IPC >= 1.0, OR thread_cpu/wall >= 2.0x | high/medium |
+| **Memory Bound** | LLC miss >= 10% AND major faults >= 100, OR high TLB pressure, OR vm_swap >= 100MB, OR memory_growth >= 50MB | high/medium/low |
 | **I/O Bound** | syscr/syscw >= 10K AND avg < 16KB, OR blkio delay >= 0.1s | high/medium |
 | **Lock Contention** | sys_pct >= 20% AND invol_cs >= 500 (high), or sys_pct >= 20% alone (low) | high/low |
-| **Scheduling Contention** | invol_cs >= 1000 AND user/wall < 0.5 (high), or invol_cs >= 1000 alone (medium) | high/medium |
+| **Scheduling Contention** | invol_cs >= 1000 AND user/wall < 0.5 (high), OR runqueue_wait >= 100ms (medium), or invol_cs >= 1000 alone (medium) | high/medium |
 
 Diagnostics appear in the `[Automatic diagnosis hints]` section. Each diagnosis includes:
 - **Suspected category** with confidence level (high/medium/low)

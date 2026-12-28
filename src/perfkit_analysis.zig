@@ -823,6 +823,76 @@ test "Confidence labels" {
     try std.testing.expectEqualStrings("low", Confidence.low.label());
 }
 
+test "writeDiagnostics detects scheduling contention from runqueue wait" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var row = Row.init();
+    row.set(.tag, "test");
+    row.set(.runqueue_wait_ns, "200000000"); // 200ms runqueue wait
+    const rows = [_]Row{row};
+
+    var storage: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    _ = try writeDiagnostics(&writer, allocator, "test", &rows, null);
+    const output = writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, output, "Suspected: Scheduling Contention") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "runqueue_wait") != null);
+}
+
+test "writeDiagnostics detects memory pressure from high swap" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var row = Row.init();
+    row.set(.tag, "test");
+    row.set(.vm_swap_kb, "204800"); // 200 MB swap
+    const rows = [_]Row{row};
+
+    var storage: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    _ = try writeDiagnostics(&writer, allocator, "test", &rows, null);
+    const output = writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, output, "Suspected: Memory Bound") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "vm_swap") != null);
+}
+
+test "writeDiagnostics detects memory growth from large increase" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var row = Row.init();
+    row.set(.tag, "test");
+    row.set(.memory_growth_kb, "102400"); // 100 MB growth
+    const rows = [_]Row{row};
+
+    var storage: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    _ = try writeDiagnostics(&writer, allocator, "test", &rows, null);
+    const output = writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, output, "Suspected: Memory Bound") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "memory_growth") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "memory leak") != null);
+}
+
+test "writeDiagnostics detects CPU bound from thread parallelism" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var row = Row.init();
+    row.set(.tag, "test");
+    row.set(.thread_cpu_us, "3000000"); // 3 seconds thread CPU
+    row.set(.wall_s, "1.0"); // 1 second wall
+    const rows = [_]Row{row};
+
+    var storage: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    _ = try writeDiagnostics(&writer, allocator, "test", &rows, null);
+    const output = writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, output, "Suspected: CPU Bound") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "thread_cpu/wall") != null);
+}
+
 test "normal approximation and erfc reference values" {
     const allocator = std.testing.allocator;
     try std.testing.expectApproxEqAbs(@as(f64, 0.15729920705028513), erfcPositive(1.0), 1.0e-12);
@@ -1112,6 +1182,11 @@ fn writeDiagnostics(writer: anytype, allocator: std.mem.Allocator, tag: []const 
     const avg_read = try medianField(allocator, rows, .avg_read_bytes);
     const avg_write = try medianField(allocator, rows, .avg_write_bytes);
     const blkio_delay = try medianField(allocator, rows, .blkio_delay_s);
+    // New metrics from CSV expansion.
+    const runqueue_wait_ns = try medianField(allocator, rows, .runqueue_wait_ns);
+    const thread_cpu_us = try medianField(allocator, rows, .thread_cpu_us);
+    const vm_swap_kb = try medianField(allocator, rows, .vm_swap_kb);
+    const memory_growth_kb = try medianField(allocator, rows, .memory_growth_kb);
 
     // === Lock Contention: multi-metric judgment ===
     // High sys CPU + high involuntary CS + (optionally high futex calls with strace)
@@ -1161,6 +1236,43 @@ fn writeDiagnostics(writer: anytype, allocator: std.mem.Allocator, tag: []const 
             try suspectedNote(writer, &wrote, .memory_bound, .medium,
                 "dtlb_miss_pct={d:.2}%, minor_pf={d}", .{ dtlb_val, minor_val },
                 "heavy page-fault/TLB pressure; consider THP/HugePages", .{});
+        }
+    }
+
+    // === New metric-based diagnostics ===
+    // Scheduling contention: high runqueue wait time
+    if (runqueue_wait_ns != null and runqueue_wait_ns.? >= 100_000_000) { // >= 100ms
+        const wait_s = runqueue_wait_ns.? / std.time.ns_per_s;
+        try suspectedNote(writer, &wrote, .scheduling_contention, .medium,
+            "runqueue_wait={d:.2} s", .{wait_s},
+            "high CPU runqueue wait indicates scheduling contention or CPU oversubscription", .{});
+    }
+
+    // Memory pressure: high swap usage
+    if (vm_swap_kb != null and vm_swap_kb.? >= 102400) { // >= 100 MB
+        try suspectedNote(writer, &wrote, .memory_bound, .medium,
+            "vm_swap={d} KiB", .{vm_swap_kb.?},
+            "significant swap usage indicates memory pressure; consider reducing memory footprint", .{});
+    }
+
+    // Memory growth: large memory growth may indicate a leak
+    if (memory_growth_kb != null and memory_growth_kb.? >= 51200) { // >= 50 MB
+        try suspectedNote(writer, &wrote, .memory_bound, .low,
+            "memory_growth={d} KiB", .{memory_growth_kb.?},
+            "large memory growth may indicate a memory leak; check allocation patterns", .{});
+    }
+
+    // Parallelism efficiency: thread CPU time vs wall time
+    if (thread_cpu_us != null) {
+        const wall_s = try medianField(allocator, rows, .wall_s);
+        if (wall_s != null and wall_s.? > 0) {
+            const thread_cpu_s = thread_cpu_us.? / 1_000_000.0;
+            const parallelism = thread_cpu_s / wall_s.?;
+            if (parallelism >= 2.0) {
+                try suspectedNote(writer, &wrote, .cpu_bound, .medium,
+                    "thread_cpu/wall={d:.2}x", .{parallelism},
+                    "high thread-level parallelism indicates multi-threaded compute workload", .{});
+            }
         }
     }
 
