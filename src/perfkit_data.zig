@@ -963,6 +963,7 @@ pub const Meta = struct {
     system_us: i64 = 0,
     max_rss_kb: i64 = 0,
     rss_floor_kb: u64 = 0,
+    vm_swap_kb: u64 = 0,
     cpus_allowed: []const u8 = "",
     major_faults: i64 = 0,
     minor_faults: i64 = 0,
@@ -978,6 +979,12 @@ pub const Meta = struct {
     blkio_delay_s: f64 = 0,
     sampled: bool = false,
     io: perfkit_io_metrics.Counters = .{},
+    sched_running_ns: u64 = 0,
+    sched_wait_ns: u64 = 0,
+    sched_count: u64 = 0,
+    has_schedstat: bool = false,
+    thread_count: u32 = 0,
+    thread_cpu_us: u64 = 0,
 };
 
 pub fn writeMeta(path: []const u8, value: Meta) !void {

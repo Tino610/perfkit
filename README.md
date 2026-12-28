@@ -40,7 +40,60 @@ Examples:
 zig-out/bin/perfkit run -- /bin/true
 zig-out/bin/perfkit run -n 5 --warmup 1 -o perfkit.csv -- ./my_app
 zig-out/bin/perfkit run --timeout 2 --strace-io -- ./my_app
+zig-out/bin/perfkit run --work-units 10000 --work-unit records -v -- ./my_app
 ```
+
+### Efficiency metrics
+
+Use `--work-units N` to specify the number of work units processed and `--work-unit NAME` to label the unit (e.g., `records`, `requests`). With `-v`, perfkit prints derived efficiency metrics:
+
+- **Throughput**: work units per second
+- **CPU/Operation**: CPU time per work unit
+- **I/O/Operation**: logical I/O bytes per work unit
+
+```bash
+zig-out/bin/perfkit run --work-units 10000 --work-unit requests -v -- ./server
+# [requests] throughput: 5000.00 requests/s, CPU/op: 0.000200 s, I/O/op: 1024.0 B
+```
+
+### Extended metrics (verbose mode)
+
+With `-v`, perfkit also prints additional diagnostic metrics beyond the CSV fields:
+
+#### CPU Scheduling
+
+- **Threads**: number of threads in the target process
+- **Thread CPU total**: sum of CPU time across all threads
+- **Sched**: running time, runqueue wait time, and schedule count (from `/proc/PID/schedstat`, may be unavailable depending on kernel config)
+
+#### I/O Performance
+
+- **IOPS**: read/write operations per second (derived from `syscr`/`syscw` and wall time)
+
+#### Memory
+
+- **Memory growth**: change in RSS from initial to peak sample
+- **VmSwap**: swap usage (from `/proc/PID/status`)
+
+```bash
+zig-out/bin/perfkit run -v -- ./my_app
+# ...
+#   threads: 4
+#   thread CPU total: 0.0950 s
+#   sched: running 0.0500 s, runqueue wait 0.0010 s, sched count 150
+#   IOPS: read 40650.00/s, write 16260.00/s
+#   memory growth: +1024 KiB
+#   VmSwap: 512 KiB
+```
+
+#### Strace syscall summary (with `--strace-io`)
+
+When using `--strace-io`, the full report highlights key syscalls with call counts, total time, average latency, and errors:
+
+- **futex**: lock contention indicator
+- **read/write**: I/O syscall latency
+- **fsync/fdatasync**: sync operation latency
+- **mmap/open**: memory mapping and file access
 
 ### Compare two commands
 
@@ -75,6 +128,8 @@ The collector writes **73 fields in a stable order**. The header is checked befo
 - Timeout and interruption handling covers the executor and its descendant tree.
 - procfs sampling covers memory, VMA, and block-I/O delay information.
 - CPU, memory, logical/physical I/O, hardware-counter, tracepoint, and strace fields are recorded when available.
+- Optional `--work-units` / `--work-unit` derive throughput, CPU-per-operation, and I/O-per-operation efficiency metrics.
+- Verbose mode additionally shows thread count, per-thread CPU time, scheduler runqueue wait, IOPS, memory growth, and VmSwap.
 
 ## Optional tools and privileges
 

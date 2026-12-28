@@ -68,6 +68,7 @@ pub fn main(init: std.process.Init) !void {
             .system_us = result.usage.system_us,
             .max_rss_kb = result.usage.max_rss_kb,
             .rss_floor_kb = result.rss_floor_kb,
+            .vm_swap_kb = result.vm_swap_kb,
             .cpus_allowed = result.cpus_allowed,
             .major_faults = result.usage.major_faults,
             .minor_faults = result.usage.minor_faults,
@@ -83,6 +84,12 @@ pub fn main(init: std.process.Init) !void {
             .blkio_delay_s = result.sample.blkio_delay_s,
             .sampled = result.sample.sampled,
             .io = result.io,
+            .sched_running_ns = if (result.schedstat) |ss| ss.running_ns else 0,
+            .sched_wait_ns = if (result.schedstat) |ss| ss.runqueue_wait_ns else 0,
+            .sched_count = if (result.schedstat) |ss| ss.sched_count else 0,
+            .has_schedstat = result.schedstat != null,
+            .thread_count = result.thread_count orelse 0,
+            .thread_cpu_us = result.thread_cpu_us orelse 0,
         });
         if (result.exit_code != 0) std.process.exit(@intCast(result.exit_code));
         return;

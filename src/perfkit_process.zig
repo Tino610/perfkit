@@ -359,6 +359,103 @@ pub const Wait4Result = struct {
     usage: Usage,
 };
 
+/// Scheduler statistics from /proc/PID/schedstat.
+/// Field 1: CPU time spent on the CPU (running time) in nanoseconds.
+/// Field 2: CPU time spent waiting on runqueue in nanoseconds.
+/// Field 3: Number of times slices have been run on this CPU.
+pub const Schedstat = struct {
+    running_ns: u64 = 0,
+    runqueue_wait_ns: u64 = 0,
+    sched_count: u64 = 0,
+
+    pub fn parse(data: []const u8) ?Schedstat {
+        var fields = std.mem.tokenizeAny(u8, data, " \t\r\n");
+        const running = fields.next() orelse return null;
+        const wait = fields.next() orelse return null;
+        const count = fields.next() orelse return null;
+        return .{
+            .running_ns = std.fmt.parseInt(u64, running, 10) catch return null,
+            .runqueue_wait_ns = std.fmt.parseInt(u64, wait, 10) catch return null,
+            .sched_count = std.fmt.parseInt(u64, count, 10) catch return null,
+        };
+    }
+};
+
+pub fn readSchedstat(allocator: Allocator, pid: Pid) ?Schedstat {
+    if (pid <= 0) return null;
+    var path_buffer: [64]u8 = undefined;
+    const path = std.mem.printSentinel(&path_buffer, "/proc/{d}/schedstat", .{pid}, 0) catch return null;
+    const data = io.readFileAlloc(allocator, path) catch return null;
+    defer allocator.free(data);
+    return Schedstat.parse(data);
+}
+
+pub fn readThreadCount(allocator: Allocator, pid: Pid) ?u32 {
+    if (pid <= 0) return null;
+    var path_buffer: [64]u8 = undefined;
+    const path = std.mem.printSentinel(&path_buffer, "/proc/{d}/status", .{pid}, 0) catch return null;
+    const data = io.readFileAlloc(allocator, path) catch return null;
+    defer allocator.free(data);
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "Threads:")) {
+            const value = std.mem.trim(u8, line["Threads:".len..], " \t\r");
+            return std.fmt.parseInt(u32, value, 10) catch null;
+        }
+    }
+    return null;
+}
+
+/// Read per-thread CPU times from /proc/PID/task/*/stat.
+/// Returns total user+system CPU time across all threads in microseconds.
+pub fn readThreadCpuTimes(allocator: Allocator, pid: Pid) ?u64 {
+    if (pid <= 0) return null;
+    var path_buffer: [64]u8 = undefined;
+    const task_dir = std.mem.printSentinel(&path_buffer, "/proc/{d}/task", .{pid}, 0) catch return null;
+    const dir = c_api.opendir(task_dir.ptr) orelse return null;
+    defer _ = c_api.closedir(dir);
+
+    var total_us: u64 = 0;
+    var found_any = false;
+    while (true) {
+        const entry = c_api.readdir(dir) orelse break;
+        const name = std.mem.sliceTo(&entry.d_name, 0);
+        const tid = numericPid(name) orelse continue;
+
+        var stat_path_buffer: [128]u8 = undefined;
+        const stat_path = std.mem.printSentinel(&stat_path_buffer, "/proc/{d}/task/{d}/stat", .{ pid, tid }, 0) catch continue;
+        const data = io.readFileAlloc(allocator, stat_path) catch continue;
+        defer allocator.free(data);
+
+        // Parse /proc/PID/task/TID/stat: fields 14 (utime) and 15 (stime) are CPU times in clock ticks.
+        // Find the closing paren of the comm field, then parse fields after it.
+        const close_paren = std.mem.lastIndexOfScalar(u8, data, ')') orelse continue;
+        var fields = std.mem.tokenizeAny(u8, data[close_paren + 1 ..], " \t\r\n");
+        var index: usize = 0;
+        var utime: u64 = 0;
+        var stime: u64 = 0;
+        var valid = false;
+        while (fields.next()) |field| : (index += 1) {
+            // After comm, field 0 is state (field 3 overall), so utime is at index 11, stime at index 12
+            if (index == 11) {
+                utime = std.fmt.parseInt(u64, field, 10) catch 0;
+            } else if (index == 12) {
+                stime = std.fmt.parseInt(u64, field, 10) catch 0;
+                valid = true;
+                break;
+            }
+        }
+        if (valid) {
+            const ticks_per_sec = sysconf(2); // _SC_CLK_TCK
+            const divisor: u64 = if (ticks_per_sec > 0) @intCast(ticks_per_sec) else 100;
+            total_us += (utime + stime) * 1_000_000 / divisor;
+            found_any = true;
+        }
+    }
+    if (!found_any) return null;
+    return total_us;
+}
+
 pub const WaitStatus = struct {
     raw: c_int,
 
@@ -1340,11 +1437,15 @@ pub const IsolatedResult = struct {
     timed_out: bool,
     background_timeout: bool,
     rss_floor_kb: u64 = 0,
+    vm_swap_kb: u64 = 0,
     cpus_allowed: []const u8 = "",
     interrupted: bool = false,
     signal_number: c_int = 0,
     sample: perfkit_sampler.Sample = .{},
     io: perfkit_io_metrics.Counters = .{},
+    schedstat: ?Schedstat = null,
+    thread_count: ?u32 = null,
+    thread_cpu_us: ?u64 = null,
 };
 
 fn sleepMs(milliseconds: u64) void {
@@ -1458,6 +1559,14 @@ fn targetRssFloor(allocator: std.mem.Allocator, pid: perfkit_proc.Pid) u64 {
     return perfkit_sampler.metric(data, "VmHWM:") orelse perfkit_sampler.metric(data, "VmRSS:") orelse 0;
 }
 
+fn targetVmSwap(allocator: std.mem.Allocator, pid: perfkit_proc.Pid) u64 {
+    const path = std.fmt.allocPrint(allocator, "/proc/{d}/status", .{pid}) catch return 0;
+    defer allocator.free(path);
+    const data = perfkit_output.readFileAlloc(allocator, path) catch return 0;
+    defer allocator.free(data);
+    return perfkit_sampler.metric(data, "VmSwap:") orelse 0;
+}
+
 fn sampleWithIo(allocator: std.mem.Allocator, target_pid: perfkit_proc.Pid, sample: *perfkit_sampler.Sample, sampler_io: *perfkit_io_metrics.Counters) !void {
     const before = perfkit_io_metrics.readPid(allocator, perfkit_proc.currentPid()) catch perfkit_io_metrics.Counters{};
     try perfkit_sampler.sampleTree(allocator, perfkit_proc.currentPid(), target_pid, sample);
@@ -1513,6 +1622,7 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
     const identity = perfkit_proc.readIdentity(target.pid) orelse return error.TargetNotFound;
     const child_io_before = perfkit_io_metrics.readPid(allocator, target.pid) catch perfkit_io_metrics.Counters{};
     const rss_floor_kb = targetRssFloor(allocator, target.pid);
+    const vm_swap_kb = targetVmSwap(allocator, target.pid);
     const cpus_allowed = try perfkit_env.cpusAllowed(allocator);
     if (options.target_pid_file) |path| {
         const text = try std.fmt.allocPrint(allocator, "{{\"pid\":{d},\"state\":\"{c}\",\"ppid\":{d},\"pgid\":{d},\"starttime\":{d}}}\n", .{ identity.pid, identity.state, identity.ppid, identity.pgid, identity.starttime });
@@ -1527,6 +1637,8 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
         if (perf_process == null) perfkit_output.eprint("[WARN] failed to attach perf; continuing without hardware counters\n", .{});
     }
     target.release();
+    const thread_count = readThreadCount(allocator, target.pid);
+    const thread_cpu_us = readThreadCpuTimes(allocator, target.pid);
     const io_before = perfkit_io_metrics.readPid(allocator, perfkit_proc.currentPid()) catch perfkit_io_metrics.Counters{};
     const start = monotonicNs();
     const deadline = if (options.timeout_ms) |timeout_ms| blk: {
@@ -1545,6 +1657,7 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
     var target_exit_ns: u64 = 0;
     var drain_end_ns: u64 = 0;
     var saw_background = false;
+    var schedstat: ?Schedstat = null;
     wait_loop: while (true) {
         const now = monotonicNs();
         if (sample_ms > 0 and now -| last_sample >= @as(u64, sample_ms) * std.time.ns_per_ms) {
@@ -1560,6 +1673,7 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
             return err;
         };
         if (event != null) {
+            schedstat = readSchedstat(allocator, target.pid);
             target_exit_ns = monotonicNs();
             break;
         }
@@ -1632,11 +1746,15 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
         .wall_ns = wall_end_ns - start,
         .usage = usage,
         .rss_floor_kb = rss_floor_kb,
+        .vm_swap_kb = vm_swap_kb,
         .cpus_allowed = cpus_allowed,
         .timed_out = timed_out,
         .background_timeout = background_timeout,
         .sample = sample,
         .io = calibrated_io,
+        .schedstat = schedstat,
+        .thread_count = thread_count,
+        .thread_cpu_us = thread_cpu_us,
     };
 }
 
@@ -1811,6 +1929,7 @@ fn executeViaExecutor(allocator: std.mem.Allocator, command: []const []const u8,
             .involuntary_context_switches = metadata.involuntary_context_switches,
         },
         .rss_floor_kb = metadata.rss_floor_kb,
+        .vm_swap_kb = metadata.vm_swap_kb,
         .cpus_allowed = metadata.cpus_allowed,
         .timed_out = timed_out or metadata.timed_out,
         .background_timeout = metadata.background_timeout,
@@ -1824,6 +1943,13 @@ fn executeViaExecutor(allocator: std.mem.Allocator, command: []const []const u8,
             .sampled = metadata.sampled,
         },
         .io = metadata.io,
+        .schedstat = if (metadata.has_schedstat) .{
+            .running_ns = metadata.sched_running_ns,
+            .runqueue_wait_ns = metadata.sched_wait_ns,
+            .sched_count = metadata.sched_count,
+        } else null,
+        .thread_count = if (metadata.thread_count > 0) metadata.thread_count else null,
+        .thread_cpu_us = if (metadata.thread_cpu_us > 0) metadata.thread_cpu_us else null,
     };
 }
 
@@ -2173,11 +2299,35 @@ fn printFullReport(row: *const perfkit_model.Row, strace_result: ?*const perfkit
     });
     if (strace_result) |result| {
         perfkit_output.print("\n[Strace Syscall Summary]\n", .{});
+        // Highlight key syscalls for lock contention and I/O analysis.
+        const key_syscalls = [_][]const u8{ "futex", "read", "write", "fsync", "fdatasync", "mmap", "open" };
+        for (key_syscalls) |name| {
+            if (result.get(name)) |entry| {
+                const avg_us = if (entry.calls > 0) entry.seconds * 1_000_000.0 / @as(f64, @floatFromInt(entry.calls)) else 0;
+                perfkit_output.print("  {s}: calls={d}, total={d:.4} s, avg={d:.2} us, errors={d}\n", .{
+                    name,
+                    entry.calls,
+                    entry.seconds,
+                    avg_us,
+                    entry.errors,
+                });
+            }
+        }
+        // Then show remaining entries.
         var entries = result.entries.iterator();
         var count: usize = 0;
         while (entries.next()) |entry| {
-            if (count >= 10) break;
-            perfkit_output.print("  {s}: calls={d}, seconds={d:.4}, errors={d}\n", .{ entry.key_ptr.*, entry.value_ptr.*.calls, entry.value_ptr.*.seconds, entry.value_ptr.*.errors });
+            if (count >= 5) break;
+            const name = entry.key_ptr.*;
+            var is_key = false;
+            for (key_syscalls) |key| {
+                if (std.mem.eql(u8, name, key)) {
+                    is_key = true;
+                    break;
+                }
+            }
+            if (is_key) continue;
+            perfkit_output.print("  {s}: calls={d}, seconds={d:.4}, errors={d}\n", .{ name, entry.value_ptr.*.calls, entry.value_ptr.*.seconds, entry.value_ptr.*.errors });
             count += 1;
         }
     }
@@ -2202,6 +2352,53 @@ fn printWorkEfficiency(result: *const IsolatedResult, work_units: u64, work_unit
         cpu_per_op,
         io_per_op,
     });
+}
+
+/// Print extended metrics that are not part of the CSV Row but useful for verbose output.
+fn printExtraMetrics(result: *const IsolatedResult, options: perfkit_cli.CollectOptions) void {
+    if (result.thread_count) |tc| {
+        perfkit_output.print("  threads: {d}\n", .{tc});
+    }
+    if (result.thread_cpu_us) |tcpu| {
+        const tcpu_s = @as(f64, @floatFromInt(tcpu)) / 1_000_000.0;
+        perfkit_output.print("  thread CPU total: {d:.4} s\n", .{tcpu_s});
+    }
+    if (result.schedstat) |ss| {
+        const wait_s = @as(f64, @floatFromInt(ss.runqueue_wait_ns)) / std.time.ns_per_s;
+        const running_s = @as(f64, @floatFromInt(ss.running_ns)) / std.time.ns_per_s;
+        perfkit_output.print("  sched: running {d:.4} s, runqueue wait {d:.4} s, sched count {d}\n", .{
+            running_s,
+            wait_s,
+            ss.sched_count,
+        });
+    }
+    if (calculateIops(result.io.syscr, result.io.syscw, result.wall_ns)) |iops| {
+        perfkit_output.print("  IOPS: read {d:.2}/s, write {d:.2}/s\n", .{ iops.read, iops.write });
+    }
+    if (options.work_units) |wu| {
+        printWorkEfficiency(result, wu, options.work_unit orelse "op");
+    }
+    if (result.sample.sampled) {
+        const growth = result.sample.memoryGrowthKb();
+        if (growth != 0) {
+            const growth_sign: []const u8 = if (growth > 0) "+" else "";
+            perfkit_output.print("  memory growth: {s}{d} KiB\n", .{ growth_sign, growth });
+        }
+    }
+    if (result.vm_swap_kb > 0) {
+        perfkit_output.print("  VmSwap: {d} KiB\n", .{result.vm_swap_kb});
+    }
+}
+
+/// Calculate read/write IOPS from syscall counts and wall time.
+/// Returns null if wall time is zero (avoid division by zero).
+pub fn calculateIops(syscr: u64, syscw: u64, wall_ns: u64) ?struct { read: f64, write: f64 } {
+    if (wall_ns == 0) return null;
+    const wall_s = @as(f64, @floatFromInt(wall_ns)) / std.time.ns_per_s;
+    return .{
+        .read = @as(f64, @floatFromInt(syscr)) / wall_s,
+        .write = @as(f64, @floatFromInt(syscw)) / wall_s,
+    };
 }
 
 fn runOne(
@@ -2255,6 +2452,9 @@ fn runOne(
         if (options.full_report) printFullReport(&row, &strace_result);
     }
     if (options.full_report and strace_path == null) printFullReport(&row, null);
+    if (options.full_report and options.verbose) {
+        printExtraMetrics(&result, options);
+    }
     if (csv_path) |path| try perfkit_csv.appendCsv(path, &row);
     if (options.summary_csv_path) |path| try perfkit_csv.appendCsv(path, &row);
     if (!options.full_report) {
@@ -2273,9 +2473,6 @@ fn runOne(
                 result.io.rchar,
                 result.io.wchar,
             });
-            if (options.work_units) |wu| {
-                printWorkEfficiency(&result, wu, options.work_unit orelse "op");
-            }
             if (result.sample.sampled) {
                 perfkit_output.print("  peak RssFile: {d} KiB, peak VMA: {d}, blkio delay: {d:.4} s\n", .{
                     result.sample.peak_rss_file_kb,
@@ -2283,6 +2480,7 @@ fn runOne(
                     result.sample.blkio_delay_s,
                 });
             }
+            printExtraMetrics(&result, options);
         }
     }
     return result.exit_code;
@@ -2507,6 +2705,8 @@ pub const Sample = struct {
     sampled: bool = false,
     tick_entries: std.ArrayList(TickEntry) = .empty,
     exclude_pid: perfkit_proc.Pid = 0,
+    initial_rss_kb: u64 = 0,
+    initial_set: bool = false,
 
     fn updateTick(self: *Sample, allocator: std.mem.Allocator, tid: u64, ticks: u64) !void {
         for (self.tick_entries.items) |*entry| {
@@ -2524,6 +2724,20 @@ pub const Sample = struct {
         const ticks_per_second = sysconf(2); // _SC_CLK_TCK
         const divisor: f64 = if (ticks_per_second > 0) @floatFromInt(ticks_per_second) else 100.0;
         self.blkio_delay_s = @as(f64, @floatFromInt(total)) / divisor;
+    }
+
+    /// Record the initial RSS on first sample for memory growth tracking.
+    fn recordInitialRss(self: *Sample, rss_file_kb: u64, rss_anon_kb: u64) void {
+        if (self.initial_set) return;
+        self.initial_rss_kb = rss_file_kb + rss_anon_kb;
+        self.initial_set = true;
+    }
+
+    /// Compute memory growth in KiB (peak - initial). Returns 0 if not sampled.
+    pub fn memoryGrowthKb(self: *const Sample) i64 {
+        if (!self.initial_set) return 0;
+        const peak = self.peak_rss_file_kb + self.peak_rss_anon_kb;
+        return @as(i64, @intCast(peak)) - @as(i64, @intCast(self.initial_rss_kb));
     }
 
     pub fn deinit(self: *Sample, allocator: std.mem.Allocator) void {
@@ -2663,6 +2877,10 @@ pub fn sampleTree(allocator: std.mem.Allocator, executor_pid: perfkit_proc.Pid, 
         try addPidSample(allocator, pid, &total);
         try sampleThreadTicks(allocator, pid, sample);
     }
+    // Record initial RSS on first non-zero sample for memory growth tracking.
+    if (!sample.initial_set and (total.rss_file_kb != 0 or total.rss_anon_kb != 0)) {
+        sample.recordInitialRss(total.rss_file_kb, total.rss_anon_kb);
+    }
     sample.peak_rss_file_kb = @max(sample.peak_rss_file_kb, total.rss_file_kb);
     sample.peak_rss_anon_kb = @max(sample.peak_rss_anon_kb, total.rss_anon_kb);
     sample.peak_vma_count = @max(sample.peak_vma_count, total.vma_count);
@@ -2731,6 +2949,124 @@ test "Sample.updateBlockDelay computes total ticks correctly" {
     // We just verify it's non-zero and reasonable.
     try std.testing.expect(sample.blkio_delay_s > 0);
     try std.testing.expect(sample.blkio_delay_s < 100);
+}
+
+test "Schedstat.parse parses valid schedstat data" {
+    const data = "123456789 987654 42\n";
+    const ss = Schedstat.parse(data).?;
+    try std.testing.expectEqual(@as(u64, 123456789), ss.running_ns);
+    try std.testing.expectEqual(@as(u64, 987654), ss.runqueue_wait_ns);
+    try std.testing.expectEqual(@as(u64, 42), ss.sched_count);
+}
+
+test "Schedstat.parse handles extra whitespace and returns null for invalid data" {
+    // Extra whitespace should be fine
+    const ss1 = Schedstat.parse("  1000  2000  10  ").?;
+    try std.testing.expectEqual(@as(u64, 1000), ss1.running_ns);
+    try std.testing.expectEqual(@as(u64, 2000), ss1.runqueue_wait_ns);
+    try std.testing.expectEqual(@as(u64, 10), ss1.sched_count);
+
+    // Missing fields should return null
+    try std.testing.expect(Schedstat.parse("1000 2000") == null);
+    try std.testing.expect(Schedstat.parse("") == null);
+    try std.testing.expect(Schedstat.parse("abc def ghi") == null);
+}
+
+test "readSchedstat reads current process schedstat" {
+    const ss = readSchedstat(std.testing.allocator, currentPid());
+    // schedstat may not be available depending on kernel config, so we just check it doesn't crash
+    if (ss) |s| {
+        // If available, values should be non-negative (they are u64)
+        _ = s.running_ns;
+        _ = s.runqueue_wait_ns;
+        _ = s.sched_count;
+    }
+}
+
+test "readThreadCount reads current process thread count" {
+    const tc = readThreadCount(std.testing.allocator, currentPid());
+    // Thread count should be available for current process
+    try std.testing.expect(tc != null);
+    try std.testing.expect(tc.? >= 1);
+}
+
+test "Sample memory growth tracking" {
+    var sample = Sample{};
+    defer sample.deinit(std.testing.allocator);
+
+    // Before any sample, growth should be 0
+    try std.testing.expectEqual(@as(i64, 0), sample.memoryGrowthKb());
+
+    // Record initial RSS
+    sample.recordInitialRss(1000, 500); // 1500 KiB total
+    try std.testing.expect(sample.initial_set);
+    try std.testing.expectEqual(@as(u64, 1500), sample.initial_rss_kb);
+
+    // Simulate peak RSS growth
+    sample.peak_rss_file_kb = 2000;
+    sample.peak_rss_anon_kb = 1000; // 3000 KiB total
+    try std.testing.expectEqual(@as(i64, 1500), sample.memoryGrowthKb()); // 3000 - 1500
+
+    // Record initial RSS again should not change it
+    sample.recordInitialRss(2000, 1000);
+    try std.testing.expectEqual(@as(u64, 1500), sample.initial_rss_kb);
+}
+
+test "VmSwap metric parsing" {
+    const data = "Name:\tmyapp\nVmSwap:\t  2048 kB\nVmHWM:\t  10240 kB\n";
+    try std.testing.expectEqual(@as(?u64, 2048), metric(data, "VmSwap:"));
+    try std.testing.expectEqual(@as(?u64, 10240), metric(data, "VmHWM:"));
+    try std.testing.expectEqual(@as(?u64, null), metric(data, "VmRSS:"));
+}
+
+test "calculateIops computes read/write IOPS correctly" {
+    // 1 second wall time, 100 read syscalls, 50 write syscalls
+    const iops = calculateIops(100, 50, std.time.ns_per_s).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 100.0), iops.read, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f64, 50.0), iops.write, 0.001);
+
+    // 2 seconds wall time
+    const iops2 = calculateIops(200, 100, 2 * std.time.ns_per_s).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 100.0), iops2.read, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f64, 50.0), iops2.write, 0.001);
+
+    // Zero wall time should return null
+    try std.testing.expect(calculateIops(100, 50, 0) == null);
+
+    // Zero syscalls should give 0 IOPS
+    const iops3 = calculateIops(0, 0, std.time.ns_per_s).?;
+    try std.testing.expectEqual(@as(f64, 0), iops3.read);
+    try std.testing.expectEqual(@as(f64, 0), iops3.write);
+}
+
+test "readThreadCpuTimes reads current process thread CPU times" {
+    const tcpu = readThreadCpuTimes(std.testing.allocator, currentPid());
+    // Should be able to read thread CPU times for current process
+    try std.testing.expect(tcpu != null);
+    // CPU time should be non-negative (it's u64)
+    _ = tcpu.?;
+}
+
+test "StraceResult.get retrieves key syscall entries" {
+    var result = StraceResult{ .entries = std.StringHashMap(Entry).init(std.testing.allocator) };
+    defer result.deinit();
+
+    // Add some test entries
+    const futex_key = try std.testing.allocator.dupe(u8, "futex");
+    try result.entries.put(futex_key, .{ .calls = 100, .seconds = 0.5, .errors = 0 });
+    const read_key = try std.testing.allocator.dupe(u8, "read");
+    try result.entries.put(read_key, .{ .calls = 200, .seconds = 0.1, .errors = 0 });
+
+    const futex = result.get("futex").?;
+    try std.testing.expectEqual(@as(u64, 100), futex.calls);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), futex.seconds, 0.001);
+
+    const read_entry = result.get("read").?;
+    try std.testing.expectEqual(@as(u64, 200), read_entry.calls);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.1), read_entry.seconds, 0.001);
+
+    // Non-existent syscall should return null
+    try std.testing.expect(result.get("nonexistent") == null);
 }
 
 pub const PerfResult = struct {
