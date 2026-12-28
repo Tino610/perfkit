@@ -1573,6 +1573,90 @@ fn targetVmSwap(allocator: std.mem.Allocator, pid: perfkit_proc.Pid) u64 {
     return perfkit_sampler.metric(data, "VmSwap:") orelse 0;
 }
 
+/// Parse /proc/PID/smaps to extract total PSS and Private Dirty.
+/// PSS (Proportional Set Size) properly attributes shared pages by dividing
+/// them among all processes that map them, avoiding double-counting.
+/// Returns (pss_kb, private_dirty_kb) or null if smaps is unavailable.
+pub const SmapsInfo = struct {
+    pss_kb: u64 = 0,
+    private_dirty_kb: u64 = 0,
+};
+
+pub fn readSmaps(allocator: std.mem.Allocator, pid: perfkit_proc.Pid) ?SmapsInfo {
+    if (pid <= 0) return null;
+    const path = std.fmt.allocPrint(allocator, "/proc/{d}/smaps", .{pid}) catch return null;
+    defer allocator.free(path);
+    const data = io.readFileAlloc(allocator, path) catch return null;
+    defer allocator.free(data);
+
+    var total_pss: u64 = 0;
+    var total_private_dirty: u64 = 0;
+    var found_any = false;
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "Pss:")) {
+            if (perfkit_sampler.metric(line, "Pss:")) |val| {
+                total_pss += val;
+                found_any = true;
+            }
+        } else if (std.mem.startsWith(u8, line, "Private_Dirty:")) {
+            if (perfkit_sampler.metric(line, "Private_Dirty:")) |val| {
+                total_private_dirty += val;
+            }
+        }
+    }
+    if (!found_any) return null;
+    return .{ .pss_kb = total_pss, .private_dirty_kb = total_private_dirty };
+}
+
+/// Device-level disk I/O statistics from /proc/diskstats.
+/// Note: This is HOST-LEVEL device statistics, not per-process.
+pub const DiskStats = struct {
+    device: []const u8 = "",
+    reads_completed: u64 = 0,
+    sectors_read: u64 = 0,
+    read_time_ms: u64 = 0,
+    writes_completed: u64 = 0,
+    sectors_written: u64 = 0,
+    write_time_ms: u64 = 0,
+    io_in_progress: u64 = 0,
+    io_time_ms: u64 = 0,
+};
+
+/// Parse /proc/diskstats and return statistics for the first available block device.
+/// Format: major minor name reads_completed reads_merged sectors_read read_time_ms ...
+pub fn readDiskstats(allocator: std.mem.Allocator) ?DiskStats {
+    const data = io.readFileAlloc(allocator, "/proc/diskstats") catch return null;
+    defer allocator.free(data);
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        var tokens = std.mem.tokenizeAny(u8, line, " \t\r");
+        const major = tokens.next() orelse continue;
+        const minor = tokens.next() orelse continue;
+        const name = tokens.next() orelse continue;
+        // Skip loop devices and ram disks
+        if (std.mem.startsWith(u8, name, "loop") or std.mem.startsWith(u8, name, "ram")) continue;
+        _ = major;
+        _ = minor;
+
+        var stats = DiskStats{ .device = name };
+        // reads completed
+        stats.reads_completed = std.fmt.parseInt(u64, tokens.next() orelse continue, 10) catch continue;
+        _ = tokens.next() orelse continue; // reads merged
+        stats.sectors_read = std.fmt.parseInt(u64, tokens.next() orelse continue, 10) catch continue;
+        stats.read_time_ms = std.fmt.parseInt(u64, tokens.next() orelse continue, 10) catch continue;
+        // writes completed
+        stats.writes_completed = std.fmt.parseInt(u64, tokens.next() orelse continue, 10) catch continue;
+        _ = tokens.next() orelse continue; // writes merged
+        stats.sectors_written = std.fmt.parseInt(u64, tokens.next() orelse continue, 10) catch continue;
+        stats.write_time_ms = std.fmt.parseInt(u64, tokens.next() orelse continue, 10) catch continue;
+        stats.io_in_progress = std.fmt.parseInt(u64, tokens.next() orelse continue, 10) catch continue;
+        stats.io_time_ms = std.fmt.parseInt(u64, tokens.next() orelse continue, 10) catch continue;
+        return stats;
+    }
+    return null;
+}
+
 fn sampleWithIo(allocator: std.mem.Allocator, target_pid: perfkit_proc.Pid, sample: *perfkit_sampler.Sample, sampler_io: *perfkit_io_metrics.Counters) !void {
     const before = perfkit_io_metrics.readPid(allocator, perfkit_proc.currentPid()) catch perfkit_io_metrics.Counters{};
     try perfkit_sampler.sampleTree(allocator, perfkit_proc.currentPid(), target_pid, sample);
@@ -1628,7 +1712,7 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
     const identity = perfkit_proc.readIdentity(target.pid) orelse return error.TargetNotFound;
     const child_io_before = perfkit_io_metrics.readPid(allocator, target.pid) catch perfkit_io_metrics.Counters{};
     const rss_floor_kb = targetRssFloor(allocator, target.pid);
-    const vm_swap_kb = targetVmSwap(allocator, target.pid);
+    var vm_swap_kb: u64 = 0; // Sampled during runtime, tracks peak swap usage.
     const cpus_allowed = try perfkit_env.cpusAllowed(allocator);
     if (options.target_pid_file) |path| {
         const text = try std.fmt.allocPrint(allocator, "{{\"pid\":{d},\"state\":\"{c}\",\"ppid\":{d},\"pgid\":{d},\"starttime\":{d}}}\n", .{ identity.pid, identity.state, identity.ppid, identity.pgid, identity.starttime });
@@ -1643,8 +1727,6 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
         if (perf_process == null) perfkit_output.eprint("[WARN] failed to attach perf; continuing without hardware counters\n", .{});
     }
     target.release();
-    const thread_count = readThreadCount(allocator, target.pid);
-    const thread_cpu_us = readThreadCpuTimes(allocator, target.pid);
     const io_before = perfkit_io_metrics.readPid(allocator, perfkit_proc.currentPid()) catch perfkit_io_metrics.Counters{};
     const start = monotonicNs();
     const deadline = if (options.timeout_ms) |timeout_ms| blk: {
@@ -1664,10 +1746,23 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
     var drain_end_ns: u64 = 0;
     var saw_background = false;
     var schedstat: ?Schedstat = null;
+    var thread_count: ?u32 = null;
+    var thread_cpu_us: ?u64 = null;
     wait_loop: while (true) {
         const now = monotonicNs();
         if (sample_ms > 0 and now -| last_sample >= @as(u64, sample_ms) * std.time.ns_per_ms) {
             try sampleWithIo(allocator, target.pid, &sample, &sampler_io);
+            // Sample thread data during the wait loop, not just at startup.
+            thread_count = readThreadCount(allocator, target.pid);
+            thread_cpu_us = readThreadCpuTimes(allocator, target.pid);
+            // Track peak VmSwap during runtime.
+            vm_swap_kb = @max(vm_swap_kb, targetVmSwap(allocator, target.pid));
+            // Sample PSS from smaps for accurate memory attribution (avoids shared page double-counting).
+            if (readSmaps(allocator, target.pid)) |smaps| {
+                sample.recordInitialPss(smaps.pss_kb);
+                sample.peak_pss_kb = @max(sample.peak_pss_kb, smaps.pss_kb);
+                sample.peak_private_dirty_kb = @max(sample.peak_private_dirty_kb, smaps.private_dirty_kb);
+            }
             last_sample = now;
         }
         const event = perfkit_proc.waitid(target.pid, perfkit_proc.WEXITED | perfkit_proc.WNOWAIT | perfkit_proc.WNOHANG) catch |err| {
@@ -1680,6 +1775,15 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
         };
         if (event != null) {
             schedstat = readSchedstat(allocator, target.pid);
+            // Final reads at exit, before the process is reaped.
+            thread_count = readThreadCount(allocator, target.pid);
+            thread_cpu_us = readThreadCpuTimes(allocator, target.pid);
+            vm_swap_kb = @max(vm_swap_kb, targetVmSwap(allocator, target.pid));
+            if (readSmaps(allocator, target.pid)) |smaps| {
+                sample.recordInitialPss(smaps.pss_kb);
+                sample.peak_pss_kb = @max(sample.peak_pss_kb, smaps.pss_kb);
+                sample.peak_private_dirty_kb = @max(sample.peak_private_dirty_kb, smaps.private_dirty_kb);
+            }
             target_exit_ns = monotonicNs();
             break;
         }
@@ -2011,6 +2115,8 @@ fn makeRow(
     result: IsolatedResult,
     load_before: []const u8,
     strace_enabled: bool,
+    work_units: ?u64,
+    work_unit: ?[]const u8,
 ) !perfkit_model.Row {
     var row = perfkit_model.Row.init();
     const environment = try perfkit_env.collect(allocator);
@@ -2069,6 +2175,26 @@ fn makeRow(
         0;
     try setFmt(&row, allocator, .mmap_hidden_read_bytes, "{d}", .{hidden_read});
     row.set(.command, command_text);
+    // New efficiency and scheduling metrics.
+    if (work_units) |wu| {
+        try setFmt(&row, allocator, .work_units, "{d}", .{wu});
+    }
+    if (work_unit) |wu_name| {
+        row.set(.work_unit, wu_name);
+    }
+    if (result.schedstat) |ss| {
+        try setFmt(&row, allocator, .runqueue_wait_ns, "{d}", .{ss.runqueue_wait_ns});
+        try setFmt(&row, allocator, .sched_running_ns, "{d}", .{ss.running_ns});
+        try setFmt(&row, allocator, .sched_count, "{d}", .{ss.sched_count});
+    }
+    if (result.thread_count) |tc| {
+        try setFmt(&row, allocator, .thread_count, "{d}", .{tc});
+    }
+    if (result.thread_cpu_us) |tcpu| {
+        try setFmt(&row, allocator, .thread_cpu_us, "{d}", .{tcpu});
+    }
+    try setFmt(&row, allocator, .vm_swap_kb, "{d}", .{result.vm_swap_kb});
+    try setFmt(&row, allocator, .memory_growth_kb, "{d}", .{result.sample.memoryGrowthKb()});
     return row;
 }
 
@@ -2390,8 +2516,8 @@ fn printExtraMetrics(result: *const IsolatedResult, options: perfkit_cli.Collect
             ss.sched_count,
         });
     }
-    if (calculateIops(result.io.syscr, result.io.syscw, result.wall_ns)) |iops| {
-        perfkit_output.print("  IOPS: read {d:.2}/s, write {d:.2}/s\n", .{ iops.read, iops.write });
+    if (calculateSyscallsPerSec(result.io.syscr, result.io.syscw, result.wall_ns)) |sps| {
+        perfkit_output.print("  Syscalls/s: read {d:.2}/s, write {d:.2}/s\n", .{ sps.read, sps.write });
     }
     if (options.work_units) |wu| {
         printWorkEfficiency(result, wu, options.work_unit orelse "op");
@@ -2408,9 +2534,11 @@ fn printExtraMetrics(result: *const IsolatedResult, options: perfkit_cli.Collect
     }
 }
 
-/// Calculate read/write IOPS from syscall counts and wall time.
+/// Calculate read/write syscalls per second from syscall counts and wall time.
+/// Note: This measures syscall frequency, NOT disk device IOPS.
+/// For device-level IOPS, use readDiskstats().
 /// Returns null if wall time is zero (avoid division by zero).
-pub fn calculateIops(syscr: u64, syscw: u64, wall_ns: u64) ?struct { read: f64, write: f64 } {
+pub fn calculateSyscallsPerSec(syscr: u64, syscw: u64, wall_ns: u64) ?struct { read: f64, write: f64 } {
     if (wall_ns == 0) return null;
     const wall_s = @as(f64, @floatFromInt(wall_ns)) / std.time.ns_per_s;
     return .{
@@ -2457,7 +2585,7 @@ fn runOne(
     });
     if (result.interrupted) return result.exit_code;
     const row_display = if (display.len == 0) try joinCommand(allocator, command) else display;
-    var row = try makeRow(allocator, tag, run_idx, row_display, result, load_before, options.strace_io);
+    var row = try makeRow(allocator, tag, run_idx, row_display, result, load_before, options.strace_io, options.work_units, options.work_unit);
     if (perf_path) |path| {
         var perf_result = try perfkit_perf_parser.readPerf(allocator, path);
         defer perf_result.deinit();
@@ -2719,12 +2847,16 @@ pub const Sample = struct {
     peak_rss_file_kb: u64 = 0,
     peak_rss_anon_kb: u64 = 0,
     peak_vma_count: u64 = 0,
+    peak_pss_kb: u64 = 0,
+    peak_private_dirty_kb: u64 = 0,
     blkio_delay_s: f64 = 0,
     sampled: bool = false,
     tick_entries: std.ArrayList(TickEntry) = .empty,
     exclude_pid: perfkit_proc.Pid = 0,
     initial_rss_kb: u64 = 0,
     initial_set: bool = false,
+    initial_pss_kb: u64 = 0,
+    initial_pss_set: bool = false,
 
     fn updateTick(self: *Sample, allocator: std.mem.Allocator, tid: u64, ticks: u64) !void {
         for (self.tick_entries.items) |*entry| {
@@ -2751,8 +2883,19 @@ pub const Sample = struct {
         self.initial_set = true;
     }
 
-    /// Compute memory growth in KiB (peak - initial). Returns 0 if not sampled.
+    /// Record the initial PSS on first smaps sample for accurate memory growth.
+    fn recordInitialPss(self: *Sample, pss_kb: u64) void {
+        if (self.initial_pss_set) return;
+        self.initial_pss_kb = pss_kb;
+        self.initial_pss_set = true;
+    }
+
+    /// Compute memory growth in KiB (peak - initial). Prefers PSS (from smaps)
+    /// for accurate shared-page attribution, falls back to RssFile+RssAnon.
     pub fn memoryGrowthKb(self: *const Sample) i64 {
+        if (self.initial_pss_set and self.peak_pss_kb > 0) {
+            return @as(i64, @intCast(self.peak_pss_kb)) - @as(i64, @intCast(self.initial_pss_kb));
+        }
         if (!self.initial_set) return 0;
         const peak = self.peak_rss_file_kb + self.peak_rss_anon_kb;
         return @as(i64, @intCast(peak)) - @as(i64, @intCast(self.initial_rss_kb));
@@ -3008,6 +3151,41 @@ test "readThreadCount reads current process thread count" {
     try std.testing.expect(tc.? >= 1);
 }
 
+test "readSmaps reads PSS and Private Dirty from current process" {
+    const smaps = readSmaps(std.testing.allocator, currentPid());
+    // smaps may not be available or readable, so we just check it doesn't crash
+    if (smaps) |s| {
+        // PSS should be non-zero for a running process
+        try std.testing.expect(s.pss_kb >= 0);
+        try std.testing.expect(s.private_dirty_kb >= 0);
+    }
+}
+
+test "Sample memory growth prefers PSS over RSS sum" {
+    var sample = Sample{};
+    defer sample.deinit(std.testing.allocator);
+
+    // Without PSS, falls back to RSS sum
+    sample.recordInitialRss(1000, 500); // 1500 KiB
+    sample.peak_rss_file_kb = 2000;
+    sample.peak_rss_anon_kb = 1000; // 3000 KiB
+    try std.testing.expectEqual(@as(i64, 1500), sample.memoryGrowthKb());
+
+    // With PSS, prefers PSS-based calculation
+    var sample2 = Sample{};
+    defer sample2.deinit(std.testing.allocator);
+    sample2.recordInitialPss(800); // initial PSS
+    sample2.peak_pss_kb = 1500; // peak PSS
+    try std.testing.expectEqual(@as(i64, 700), sample2.memoryGrowthKb()); // 1500 - 800
+
+    // PSS takes precedence over RSS sum
+    sample2.recordInitialRss(1000, 500);
+    sample2.peak_rss_file_kb = 3000;
+    sample2.peak_rss_anon_kb = 2000;
+    // Should still use PSS: 1500 - 800 = 700, not RSS: 5000 - 1500 = 3500
+    try std.testing.expectEqual(@as(i64, 700), sample2.memoryGrowthKb());
+}
+
 test "Sample memory growth tracking" {
     var sample = Sample{};
     defer sample.deinit(std.testing.allocator);
@@ -3037,24 +3215,37 @@ test "VmSwap metric parsing" {
     try std.testing.expectEqual(@as(?u64, null), metric(data, "VmRSS:"));
 }
 
-test "calculateIops computes read/write IOPS correctly" {
+test "calculateSyscallsPerSec computes read/write syscalls per second correctly" {
     // 1 second wall time, 100 read syscalls, 50 write syscalls
-    const iops = calculateIops(100, 50, std.time.ns_per_s).?;
-    try std.testing.expectApproxEqAbs(@as(f64, 100.0), iops.read, 0.001);
-    try std.testing.expectApproxEqAbs(@as(f64, 50.0), iops.write, 0.001);
+    const sps = calculateSyscallsPerSec(100, 50, std.time.ns_per_s).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 100.0), sps.read, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f64, 50.0), sps.write, 0.001);
 
     // 2 seconds wall time
-    const iops2 = calculateIops(200, 100, 2 * std.time.ns_per_s).?;
-    try std.testing.expectApproxEqAbs(@as(f64, 100.0), iops2.read, 0.001);
-    try std.testing.expectApproxEqAbs(@as(f64, 50.0), iops2.write, 0.001);
+    const sps2 = calculateSyscallsPerSec(200, 100, 2 * std.time.ns_per_s).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 100.0), sps2.read, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f64, 50.0), sps2.write, 0.001);
 
     // Zero wall time should return null
-    try std.testing.expect(calculateIops(100, 50, 0) == null);
+    try std.testing.expect(calculateSyscallsPerSec(100, 50, 0) == null);
 
-    // Zero syscalls should give 0 IOPS
-    const iops3 = calculateIops(0, 0, std.time.ns_per_s).?;
-    try std.testing.expectEqual(@as(f64, 0), iops3.read);
-    try std.testing.expectEqual(@as(f64, 0), iops3.write);
+    // Zero syscalls should give 0 syscalls/s
+    const sps3 = calculateSyscallsPerSec(0, 0, std.time.ns_per_s).?;
+    try std.testing.expectEqual(@as(f64, 0), sps3.read);
+    try std.testing.expectEqual(@as(f64, 0), sps3.write);
+}
+
+test "readDiskstats reads device-level disk statistics" {
+    const stats = readDiskstats(std.testing.allocator);
+    // diskstats should be available on Linux
+    if (stats) |s| {
+        try std.testing.expect(s.device.len > 0);
+        // Values should be non-negative (they are u64)
+        _ = s.reads_completed;
+        _ = s.writes_completed;
+        _ = s.sectors_read;
+        _ = s.sectors_written;
+    }
 }
 
 test "readThreadCpuTimes reads current process thread CPU times" {

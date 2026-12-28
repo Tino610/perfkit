@@ -334,7 +334,7 @@ test "parse analyze and exec" {
 
 /// The CSV schema is part of the on-disk format.  Keep this array in exactly
 /// the same order as CSV_FIELDS in perfkit.
-pub const field_count = 73;
+pub const field_count = 82;
 pub const CSV_FIELDS = [field_count][]const u8{
     "timestamp",         "tag",               "run_idx",                "exit_code",             "strace_mode",
     "strace_time_kind",  "perf_scope",        "perf_running_pct",       "load_before",           "load_after",
@@ -350,7 +350,9 @@ pub const CSV_FIELDS = [field_count][]const u8{
     "tp_munmap",         "tp_madvise",        "tp_sync",                "tp_page_cache_add",     "tp_block_rq_issue",
     "strace_io_calls",   "strace_io_time_s",  "strace_mmap_calls",      "strace_munmap_calls",   "strace_madvise_calls",
     "strace_sync_calls", "strace_open_calls", "strace_futex_calls",     "host",                  "cpu_model",
-    "cpus_allowed",      "cwd",               "command",
+    "cpus_allowed",      "cwd",               "command",                "work_units",            "work_unit",
+    "runqueue_wait_ns",  "sched_running_ns",  "sched_count",            "thread_count",          "thread_cpu_us",
+    "vm_swap_kb",        "memory_growth_kb",
 };
 pub const csv_fields = CSV_FIELDS;
 
@@ -428,6 +430,15 @@ pub const Field = enum(u8) {
     cpus_allowed = 70,
     cwd = 71,
     command = 72,
+    work_units = 73,
+    work_unit = 74,
+    runqueue_wait_ns = 75,
+    sched_running_ns = 76,
+    sched_count = 77,
+    thread_count = 78,
+    thread_cpu_us = 79,
+    vm_swap_kb = 80,
+    memory_growth_kb = 81,
 
     pub fn name(self: Field) []const u8 {
         return CSV_FIELDS[@backingInt(self)];
@@ -553,12 +564,15 @@ pub const Stat = struct {
     }
 };
 
-test "schema has 73 ordered fields and row accessors" {
-    try std.testing.expectEqual(@as(usize, 73), CSV_FIELDS.len);
-    try std.testing.expectEqual(@as(usize, 73), @typeInfo(Field).@"enum".field_names.len);
+test "schema has 82 ordered fields and row accessors" {
+    try std.testing.expectEqual(@as(usize, 82), CSV_FIELDS.len);
+    try std.testing.expectEqual(@as(usize, 82), @typeInfo(Field).@"enum".field_names.len);
     try std.testing.expectEqualStrings("timestamp", CSV_FIELDS[0]);
     try std.testing.expectEqualStrings("command", CSV_FIELDS[72]);
+    try std.testing.expectEqualStrings("work_units", CSV_FIELDS[73]);
+    try std.testing.expectEqualStrings("memory_growth_kb", CSV_FIELDS[81]);
     try std.testing.expectEqual(Field.wall_s, Field.fromName("wall_s").?);
+    try std.testing.expectEqual(Field.work_units, Field.fromName("work_units").?);
 
     var row = Row.init();
     try std.testing.expect(row.setByName("wall_s", "1.25"));

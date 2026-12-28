@@ -142,7 +142,21 @@ Diagnostics appear in the `[Automatic diagnosis hints]` section of analysis outp
 
 ## CSV format
 
-The collector writes **73 fields in a stable order**. The header is checked before appending, and existing files with a different header are rejected. Older or partial CSV files with recognized column names can also be read for analysis.
+The collector writes **82 fields in a stable order**. The header is checked before appending, and existing files with a different header are rejected. Older or partial CSV files with recognized column names can also be read for analysis.
+
+In addition to the original 73 fields, the following efficiency and scheduling metrics are now included:
+
+| Field | Description |
+|-------|-------------|
+| `work_units` | Number of work units processed (from `--work-units`) |
+| `work_unit` | Unit name (from `--work-unit`) |
+| `runqueue_wait_ns` | CPU runqueue wait time from schedstat |
+| `sched_running_ns` | CPU running time from schedstat |
+| `sched_count` | Number of times scheduled on CPU |
+| `thread_count` | Number of threads in target process |
+| `thread_cpu_us` | Total CPU time across all threads (microseconds) |
+| `vm_swap_kb` | Swap usage in KiB |
+| `memory_growth_kb` | Memory growth from initial to peak RSS (KiB) |
 
 ## Process and metric behavior
 
@@ -153,7 +167,8 @@ The collector writes **73 fields in a stable order**. The header is checked befo
 - procfs sampling covers memory, VMA, and block-I/O delay information.
 - CPU, memory, logical/physical I/O, hardware-counter, tracepoint, and strace fields are recorded when available.
 - Optional `--work-units` / `--work-unit` derive throughput, CPU-per-operation, and I/O-per-operation efficiency metrics.
-- Verbose mode additionally shows thread count, per-thread CPU time, scheduler runqueue wait, IOPS, memory growth, and VmSwap.
+- Thread count, per-thread CPU time, scheduler runqueue wait, VmSwap, and memory growth are sampled during execution and recorded in CSV for historical analysis and A/B comparison.
+- Verbose mode additionally shows IOPS derived from syscall counts.
 
 ## Optional tools and privileges
 
