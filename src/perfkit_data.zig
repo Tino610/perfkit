@@ -30,6 +30,8 @@ pub const CollectOptions = struct {
     verbose: bool = false,
     strace_io: bool = false,
     shell: bool = false,
+    work_units: ?u64 = null,
+    work_unit: ?[]const u8 = null,
     cmd_a: ?[]const u8 = null,
     cmd_b: ?[]const u8 = null,
     tag_a: []const u8 = "A",
@@ -115,6 +117,12 @@ fn parseCollectInto(opts: *CollectOptions, arg: []const u8, args: []const []cons
         const value = try parseUsize(text);
         if (value > std.math.maxInt(u32)) return error.InvalidArgument;
         opts.sample_ms = @intCast(value);
+    } else if (isOption(arg, "", "--work-units")) {
+        const text = if (longValue(arg, "--work-units")) |v| v else try valueAfter(args, index);
+        opts.work_units = try parseUsize(text);
+        if (opts.work_units.? == 0) return error.InvalidArgument;
+    } else if (isOption(arg, "", "--work-unit")) {
+        opts.work_unit = if (longValue(arg, "--work-unit")) |v| v else try valueAfter(args, index);
     } else if (std.mem.eql(u8, arg, "--no-perf")) {
         opts.no_perf = true;
     } else if (std.mem.eql(u8, arg, "--quiet-cmd")) {
@@ -265,6 +273,29 @@ test "parse run and compare" {
     const compare = try parseCompare(&compare_args);
     try std.testing.expectEqual(@as(usize, 3), compare.repeat);
     try std.testing.expectEqualStrings("false", compare.cmd_b.?);
+}
+
+test "parse work units options" {
+    const run_args = [_][]const u8{ "--work-units", "10000", "--work-unit", "records", "--", "echo", "hello" };
+    const run = try parseRun(&run_args);
+    try std.testing.expectEqual(@as(?u64, 10000), run.work_units);
+    try std.testing.expectEqualStrings("records", run.work_unit.?);
+
+    // Test with = syntax
+    const run_args2 = [_][]const u8{ "--work-units=5000", "--work-unit=requests", "--", "true" };
+    const run2 = try parseRun(&run_args2);
+    try std.testing.expectEqual(@as(?u64, 5000), run2.work_units);
+    try std.testing.expectEqualStrings("requests", run2.work_unit.?);
+
+    // Test that work_units=0 is rejected
+    const bad_args = [_][]const u8{ "--work-units", "0", "--", "true" };
+    try std.testing.expectError(error.InvalidArgument, parseRun(&bad_args));
+
+    // Test compare mode
+    const compare_args = [_][]const u8{ "--a", "true", "--b", "false", "--work-units", "1000", "--work-unit", "ops" };
+    const compare = try parseCompare(&compare_args);
+    try std.testing.expectEqual(@as(?u64, 1000), compare.work_units);
+    try std.testing.expectEqualStrings("ops", compare.work_unit.?);
 }
 
 test "parse analyze and exec" {

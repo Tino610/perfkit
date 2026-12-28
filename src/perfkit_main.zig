@@ -104,6 +104,8 @@ fn printSubcommandHelp(command: []const u8) void {
             \\  -o, --csv FILE       append metrics to a compatible CSV
             \\  --pin CPUS           pin to taskset CPUs
             \\  --sample-ms MS       procfs sampling interval; 0 disables
+            \\  --work-units N       number of work units for efficiency metrics
+            \\  --work-unit NAME     unit name (e.g., records, requests)
             \\  --strace-io          collect strace syscall diagnostics
             \\  --no-perf            disable perf hardware counters
             \\  --quiet-cmd          discard target stdout/stderr
@@ -117,6 +119,8 @@ fn printSubcommandHelp(command: []const u8) void {
             \\  --timeout SECONDS    per-round timeout for both commands
             \\  --pin CPUS           pin executor and target to taskset CPUs
             \\  --sample-ms MS       procfs sampling interval; 0 disables
+            \\  --work-units N       number of work units for efficiency metrics
+            \\  --work-unit NAME     unit name (e.g., records, requests)
             \\  --no-perf            disable perf hardware counters
             \\  --quiet-cmd          discard target stdout/stderr
             \\  -v, --verbose        print the complete per-round report

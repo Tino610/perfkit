@@ -101,13 +101,13 @@ fn spawnImpl(allocator: std.mem.Allocator, command: []const []const u8, quiet: b
     }
     if (pid == 0) {
         _ = setpgid(0, 0);
+        _ = setenv("LC_ALL", "C", 1);
         if (stderr_z) |path| {
             const fd = open(path.ptr, 1 | 64 | 512, @as(c_uint, 0o666));
             if (fd >= 0) {
                 _ = dup2(fd, 2);
                 _ = close(fd);
             }
-            _ = setenv("LC_ALL", "C", 1);
         }
         var err_fd: c_int = -1;
         if (quiet) {
@@ -1361,12 +1361,47 @@ fn waitStatusCode(status: perfkit_proc.WaitStatus) i32 {
     return 1;
 }
 
+fn countPerfEventFds(pid: Pid) usize {
+    if (pid <= 0) return 0;
+    var path_buffer: [64]u8 = undefined;
+    const path = std.mem.printSentinel(&path_buffer, "/proc/{d}/fd", .{pid}, 0) catch return 0;
+    const dir = c_api.opendir(path.ptr) orelse return 0;
+    defer _ = c_api.closedir(dir);
+    var count: usize = 0;
+    while (true) {
+        const entry = c_api.readdir(dir) orelse break;
+        const name = std.mem.sliceTo(&entry.d_name, 0);
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+        // Build full path to the fd symlink and read its target.
+        var fd_path_buffer: [128]u8 = undefined;
+        const fd_path = std.mem.printSentinel(&fd_path_buffer, "/proc/{d}/fd/{s}", .{ pid, name }, 0) catch continue;
+        var target_buffer: [256]u8 = undefined;
+        const target_len = readlink(fd_path.ptr, &target_buffer, target_buffer.len - 1);
+        if (target_len <= 0) continue;
+        target_buffer[@intCast(target_len)] = 0;
+        const target = std.mem.sliceTo(&target_buffer, 0);
+        if (std.mem.indexOf(u8, target, "perf_event") != null) count += 1;
+    }
+    return count;
+}
+
 fn waitPerfReady(perf: *perfkit_exec.Target, event_count: usize) bool {
     const deadline = monotonicNs() + 10 * std.time.ns_per_s;
+    var consecutive_sleeping: usize = 0;
     while (monotonicNs() < deadline) {
         const identity = perfkit_proc.readIdentity(perf.pid) orelse return false;
         if (identity.isZombie()) return false;
-        if (perfkit_proc.countFds(perf.pid) >= event_count) return true;
+        if (countPerfEventFds(perf.pid) >= event_count) {
+            // Require consecutive sleeping observations, matching Python behavior.
+            if (identity.state == 'S' or identity.state == 'D') {
+                consecutive_sleeping += 1;
+                if (consecutive_sleeping >= 3) return true;
+            } else {
+                consecutive_sleeping = 0;
+            }
+        } else {
+            consecutive_sleeping = 0;
+        }
         sleepMs(2);
     }
     return false;
@@ -1430,6 +1465,11 @@ fn sampleWithIo(allocator: std.mem.Allocator, target_pid: perfkit_proc.Pid, samp
     sampler_io.* = perfkit_io_metrics.Counters.add(sampler_io.*, perfkit_io_metrics.Counters.delta(after, before));
 }
 
+const DrainWithSamplingResult = struct {
+    completed: bool,
+    saw_children: bool,
+};
+
 fn drainWithSampling(
     allocator: std.mem.Allocator,
     target_pid: perfkit_proc.Pid,
@@ -1438,8 +1478,10 @@ fn drainWithSampling(
     sample: *perfkit_sampler.Sample,
     sampler_io: *perfkit_io_metrics.Counters,
     timeout_ms: u64,
-) !bool {
+    sampling_enabled: bool,
+) !DrainWithSamplingResult {
     const deadline = monotonicNs() + timeout_ms * std.time.ns_per_ms;
+    var saw_children = false;
     while (true) {
         _ = try perfkit_proc.reapAvailableChildren(allocator, perfkit_proc.currentPid(), target_pid, usage);
         const processes = try perfkit_proc.backgroundProcesses(allocator, perfkit_proc.currentPid(), target_pid, identity);
@@ -1448,15 +1490,24 @@ fn drainWithSampling(
         for (processes) |process_identity| {
             if (process_identity.pid != sample.exclude_pid) remaining += 1;
         }
-        if (remaining == 0) return true;
-        try sampleWithIo(allocator, target_pid, sample, sampler_io);
-        if (monotonicNs() >= deadline) return false;
+        if (remaining == 0) return .{ .completed = true, .saw_children = saw_children };
+        saw_children = true;
+        if (sampling_enabled) {
+            try sampleWithIo(allocator, target_pid, sample, sampler_io);
+        }
+        if (monotonicNs() >= deadline) return .{ .completed = false, .saw_children = true };
         sleepMs(20);
     }
 }
 
+fn clampSampleMs(sample_ms: u32) u32 {
+    return if (sample_ms > 0 and sample_ms < 50) 50 else sample_ms;
+}
+
 pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8, options: IsolatedOptions) !IsolatedResult {
     _ = perfkit_proc.setChildSubreaper();
+    // Clamp non-zero sample intervals to a minimum of 50ms, matching Python behavior.
+    const sample_ms = clampSampleMs(options.sample_ms);
     var target = try perfkit_exec.spawnPaused(allocator, command, options.quiet);
     defer target.deinit();
     const identity = perfkit_proc.readIdentity(target.pid) orelse return error.TargetNotFound;
@@ -1485,25 +1536,33 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
 
     var usage = perfkit_proc.Usage{};
     var sample = perfkit_sampler.Sample{};
+    defer sample.deinit(allocator);
     sample.exclude_pid = if (perf_process) |perf| perf.pid else 0;
     var sampler_io = perfkit_io_metrics.Counters{};
     var last_sample: u64 = 0;
     var timed_out = false;
     var fallback_wait: ?perfkit_proc.Wait4Result = null;
+    var target_exit_ns: u64 = 0;
+    var drain_end_ns: u64 = 0;
+    var saw_background = false;
     wait_loop: while (true) {
         const now = monotonicNs();
-        if (options.sample_ms > 0 and now -| last_sample >= @as(u64, options.sample_ms) * std.time.ns_per_ms) {
+        if (sample_ms > 0 and now -| last_sample >= @as(u64, sample_ms) * std.time.ns_per_ms) {
             try sampleWithIo(allocator, target.pid, &sample, &sampler_io);
             last_sample = now;
         }
         const event = perfkit_proc.waitid(target.pid, perfkit_proc.WEXITED | perfkit_proc.WNOWAIT | perfkit_proc.WNOHANG) catch |err| {
             if (err == error.NotChild) {
                 fallback_wait = (try perfkit_proc.wait4(target.pid, 0)) orelse return error.WaitFailed;
+                target_exit_ns = monotonicNs();
                 break :wait_loop;
             }
             return err;
         };
-        if (event != null) break;
+        if (event != null) {
+            target_exit_ns = monotonicNs();
+            break;
+        }
         if (monotonicNs() >= deadline) {
             timed_out = true;
             _ = perfkit_proc.signalIfStartTime(target.pid, identity.starttime, perfkit_proc.SIGTERM);
@@ -1516,6 +1575,7 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
                 options.cleanup_timeout_ms,
             );
             _ = perfkit_proc.signalIfStartTime(target.pid, identity.starttime, perfkit_proc.SIGKILL);
+            target_exit_ns = monotonicNs();
             break;
         }
         sleepMs(20);
@@ -1523,7 +1583,7 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
 
     var background_timeout = false;
     if (!timed_out) {
-        const completed = try drainWithSampling(
+        const drain_result = try drainWithSampling(
             allocator,
             target.pid,
             identity,
@@ -1531,8 +1591,11 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
             &sample,
             &sampler_io,
             options.background_timeout_ms,
+            sample_ms > 0,
         );
-        if (!completed) {
+        drain_end_ns = monotonicNs();
+        saw_background = drain_result.saw_children;
+        if (!drain_result.completed) {
             background_timeout = true;
             _ = try perfkit_proc.cleanupDescendants(
                 allocator,
@@ -1542,7 +1605,10 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
                 &usage,
                 options.cleanup_timeout_ms,
             );
+            drain_end_ns = monotonicNs();
         }
+    } else {
+        drain_end_ns = target_exit_ns;
     }
 
     var final_wait: perfkit_proc.Wait4Result = undefined;
@@ -1560,9 +1626,10 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
     const calibrated_io = perfkit_io_metrics.Counters.sub(without_sampler, profiler_read);
     usage.merge(final_wait.usage);
     const target_code = waitStatusCode(final_wait.status);
+    const wall_end_ns = if (saw_background) drain_end_ns else target_exit_ns;
     return .{
         .exit_code = if (timed_out or background_timeout) 124 else target_code,
-        .wall_ns = monotonicNs() - start,
+        .wall_ns = wall_end_ns - start,
         .usage = usage,
         .rss_floor_kb = rss_floor_kb,
         .cpus_allowed = cpus_allowed,
@@ -2117,6 +2184,26 @@ fn printFullReport(row: *const perfkit_model.Row, strace_result: ?*const perfkit
     perfkit_output.print("================================================================================\n", .{});
 }
 
+fn printWorkEfficiency(result: *const IsolatedResult, work_units: u64, work_unit: []const u8) void {
+    if (work_units == 0) return;
+    const wu = @as(f64, @floatFromInt(work_units));
+    const wall_s = @as(f64, @floatFromInt(result.wall_ns)) / std.time.ns_per_s;
+    const cpu_s = @as(f64, @floatFromInt(result.usage.user_us + result.usage.system_us)) / 1_000_000.0;
+    const io_bytes = @as(f64, @floatFromInt(result.io.rchar + result.io.wchar));
+
+    const throughput = wu / wall_s;
+    const cpu_per_op = cpu_s / wu;
+    const io_per_op = io_bytes / wu;
+
+    perfkit_output.print("  [{s}] throughput: {d:.2} {s}/s, CPU/op: {d:.6} s, I/O/op: {d:.1} B\n", .{
+        work_unit,
+        throughput,
+        work_unit,
+        cpu_per_op,
+        io_per_op,
+    });
+}
+
 fn runOne(
     allocator: std.mem.Allocator,
     command: []const []const u8,
@@ -2186,6 +2273,9 @@ fn runOne(
                 result.io.rchar,
                 result.io.wchar,
             });
+            if (options.work_units) |wu| {
+                printWorkEfficiency(&result, wu, options.work_unit orelse "op");
+            }
             if (result.sample.sampled) {
                 perfkit_output.print("  peak RssFile: {d} KiB, peak VMA: {d}, blkio delay: {d:.4} s\n", .{
                     result.sample.peak_rss_file_kb,
@@ -2261,6 +2351,7 @@ pub fn prepareOptions(allocator: std.mem.Allocator, options: perfkit_cli.Collect
 }
 
 fn runWarmup(allocator: std.mem.Allocator, command: []const []const u8, options: perfkit_cli.CollectOptions) !i32 {
+    if (options.drop_caches) try dropCaches();
     const result = try executeViaExecutor(allocator, command, .{
         .timeout_ms = options.timeout_ms,
         .quiet = options.quiet_cmd,
@@ -2414,29 +2505,29 @@ pub const Sample = struct {
     peak_vma_count: u64 = 0,
     blkio_delay_s: f64 = 0,
     sampled: bool = false,
-    tick_entries: [256]TickEntry = undefined,
-    tick_count: usize = 0,
+    tick_entries: std.ArrayList(TickEntry) = .empty,
     exclude_pid: perfkit_proc.Pid = 0,
 
-    fn updateTick(self: *Sample, tid: u64, ticks: u64) void {
-        for (self.tick_entries[0..self.tick_count]) |*entry| {
+    fn updateTick(self: *Sample, allocator: std.mem.Allocator, tid: u64, ticks: u64) !void {
+        for (self.tick_entries.items) |*entry| {
             if (entry.tid == tid) {
                 entry.ticks = @max(entry.ticks, ticks);
                 return;
             }
         }
-        if (self.tick_count < self.tick_entries.len) {
-            self.tick_entries[self.tick_count] = .{ .tid = tid, .ticks = ticks };
-            self.tick_count += 1;
-        }
+        try self.tick_entries.append(allocator, .{ .tid = tid, .ticks = ticks });
     }
 
     fn updateBlockDelay(self: *Sample) void {
         var total: u64 = 0;
-        for (self.tick_entries[0..self.tick_count]) |entry| total += entry.ticks;
+        for (self.tick_entries.items) |entry| total += entry.ticks;
         const ticks_per_second = sysconf(2); // _SC_CLK_TCK
         const divisor: f64 = if (ticks_per_second > 0) @floatFromInt(ticks_per_second) else 100.0;
         self.blkio_delay_s = @as(f64, @floatFromInt(total)) / divisor;
+    }
+
+    pub fn deinit(self: *Sample, allocator: std.mem.Allocator) void {
+        self.tick_entries.deinit(allocator);
     }
 };
 
@@ -2526,7 +2617,7 @@ fn sampleThreadTicks(allocator: std.mem.Allocator, pid: perfkit_proc.Pid, sample
                 defer allocator.free(path);
                 if (io.readFileAlloc(allocator, path)) |data| {
                     defer allocator.free(data);
-                    if (blockTicks(data)) |ticks| sample.updateTick(@intCast(tid), ticks);
+                    if (blockTicks(data)) |ticks| try sample.updateTick(allocator, @intCast(tid), ticks);
                 } else |_| {}
             }
         }
@@ -2534,13 +2625,36 @@ fn sampleThreadTicks(allocator: std.mem.Allocator, pid: perfkit_proc.Pid, sample
 }
 
 pub fn sampleTree(allocator: std.mem.Allocator, executor_pid: perfkit_proc.Pid, target_pid: perfkit_proc.Pid, sample: *Sample) !void {
+    _ = executor_pid; // Sampling scope is target process tree + process group, not executor descendants.
     var pids: std.ArrayList(perfkit_proc.Pid) = .empty;
     defer pids.deinit(allocator);
     try pids.append(allocator, target_pid);
-    const descendants = try perfkit_proc.findDescendants(allocator, executor_pid);
+
+    // Add target's descendants (the target process tree).
+    const descendants = try perfkit_proc.findDescendants(allocator, target_pid);
     defer allocator.free(descendants);
     for (descendants) |pid| {
         if (pid != target_pid) try pids.append(allocator, pid);
+    }
+
+    // Add process group members of the target (if target is a group leader).
+    if (perfkit_proc.readIdentity(target_pid)) |identity| {
+        if (identity.pgid == target_pid) {
+            const group = try perfkit_proc.processGroupPids(allocator, identity.pgid);
+            defer allocator.free(group);
+            for (group) |pid| {
+                if (pid != target_pid) {
+                    var already = false;
+                    for (pids.items) |existing| {
+                        if (existing == pid) {
+                            already = true;
+                            break;
+                        }
+                    }
+                    if (!already) try pids.append(allocator, pid);
+                }
+            }
+        }
     }
 
     var total = PidSample{};
@@ -2553,7 +2667,7 @@ pub fn sampleTree(allocator: std.mem.Allocator, executor_pid: perfkit_proc.Pid, 
     sample.peak_rss_anon_kb = @max(sample.peak_rss_anon_kb, total.rss_anon_kb);
     sample.peak_vma_count = @max(sample.peak_vma_count, total.vma_count);
     sample.updateBlockDelay();
-    if (total.vma_count != 0 or total.rss_file_kb != 0 or total.rss_anon_kb != 0 or sample.tick_count != 0) sample.sampled = true;
+    if (total.vma_count != 0 or total.rss_file_kb != 0 or total.rss_anon_kb != 0 or sample.tick_entries.items.len != 0) sample.sampled = true;
 }
 
 test "proc metric parser" {
@@ -2561,6 +2675,62 @@ test "proc metric parser" {
     try std.testing.expectEqual(@as(?u64, 12), metric(data, "RssFile:"));
     try std.testing.expectEqual(@as(?u64, 34), metric(data, "RssAnon:"));
     try std.testing.expectEqual(@as(?u64, null), metric(data, "VmRSS:"));
+}
+
+test "clampSampleMs enforces 50ms minimum for non-zero values" {
+    try std.testing.expectEqual(@as(u32, 0), clampSampleMs(0));
+    try std.testing.expectEqual(@as(u32, 50), clampSampleMs(1));
+    try std.testing.expectEqual(@as(u32, 50), clampSampleMs(25));
+    try std.testing.expectEqual(@as(u32, 50), clampSampleMs(49));
+    try std.testing.expectEqual(@as(u32, 50), clampSampleMs(50));
+    try std.testing.expectEqual(@as(u32, 100), clampSampleMs(100));
+    try std.testing.expectEqual(@as(u32, 200), clampSampleMs(200));
+}
+
+test "Sample.updateTick handles more than 256 entries dynamically" {
+    var sample = Sample{};
+    defer sample.deinit(std.testing.allocator);
+
+    // Add 300 unique TIDs (more than the old fixed 256 limit).
+    for (0..300) |i| {
+        try sample.updateTick(std.testing.allocator, @intCast(i + 1), @intCast(i * 10));
+    }
+    try std.testing.expectEqual(@as(usize, 300), sample.tick_entries.items.len);
+
+    // Verify all entries are stored correctly.
+    for (0..300) |i| {
+        const entry = sample.tick_entries.items[i];
+        try std.testing.expectEqual(@as(u64, i + 1), entry.tid);
+        try std.testing.expectEqual(@as(u64, i * 10), entry.ticks);
+    }
+}
+
+test "Sample.updateTick updates existing TID with max ticks" {
+    var sample = Sample{};
+    defer sample.deinit(std.testing.allocator);
+
+    try sample.updateTick(std.testing.allocator, 100, 50);
+    try sample.updateTick(std.testing.allocator, 100, 30); // Lower - should not update
+    try sample.updateTick(std.testing.allocator, 100, 80); // Higher - should update
+
+    try std.testing.expectEqual(@as(usize, 1), sample.tick_entries.items.len);
+    try std.testing.expectEqual(@as(u64, 100), sample.tick_entries.items[0].tid);
+    try std.testing.expectEqual(@as(u64, 80), sample.tick_entries.items[0].ticks);
+}
+
+test "Sample.updateBlockDelay computes total ticks correctly" {
+    var sample = Sample{};
+    defer sample.deinit(std.testing.allocator);
+
+    try sample.updateTick(std.testing.allocator, 1, 100);
+    try sample.updateTick(std.testing.allocator, 2, 200);
+    try sample.updateTick(std.testing.allocator, 3, 300);
+
+    sample.updateBlockDelay();
+    // Total = 600 ticks. With typical 100 Hz clock, this is 6.0 seconds.
+    // We just verify it's non-zero and reasonable.
+    try std.testing.expect(sample.blkio_delay_s > 0);
+    try std.testing.expect(sample.blkio_delay_s < 100);
 }
 
 pub const PerfResult = struct {

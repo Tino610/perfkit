@@ -384,15 +384,16 @@ pub fn calcDelta(
 
     try writeChangeText(writer, base_stat, target_stat, kind);
     const diff = target_stat.med - base_stat.med;
-    // The reference returns immediately for a zero baseline, so this case
-    // never receives a significance/verdict mark.
-    if (base_stat.med == 0) return finishDelta(&output, .none);
-    const pct = 100.0 * diff / absolute(base_stat.med);
-    if (absolute(pct) < 3.0) return finishDelta(&output, .none);
     const direction = lower_better orelse return finishDelta(&output, .none);
     if (@min(base_stat.n, target_stat.n) < 4) return finishDelta(&output, .insufficient);
     if (diff == 0) return finishDelta(&output, .none);
     if (base_stat.values.len == 0 or target_stat.values.len == 0) return finishDelta(&output, .insignificant);
+    // For zero baseline, skip the percentage threshold (cannot compute pct) but
+    // still run sample count and Mann-Whitney significance checks.
+    if (base_stat.med != 0) {
+        const pct = 100.0 * diff / absolute(base_stat.med);
+        if (absolute(pct) < 3.0) return finishDelta(&output, .none);
+    }
     const p = try mannWhitneyP(allocator, base_stat.values, target_stat.values);
     if (p >= 0.05) return finishDelta(&output, .insignificant);
     const improved = (diff < 0) == direction;
@@ -700,7 +701,8 @@ test "delta threshold and verdict marks" {
     var zero = try calcDelta(allocator, zero_base, nonzero_target, true, .s);
     defer zero.deinit();
     try std.testing.expectEqualStrings("+1.000 s (baseline is 0)", zero.text);
-    try std.testing.expectEqual(Mark.none, zero.mark);
+    // Zero baseline now proceeds to Mann-Whitney; diff > 0 with lower_better=true is a regression.
+    try std.testing.expectEqual(Mark.regressed, zero.mark);
 }
 
 test "filtering and table formatting" {
@@ -808,7 +810,7 @@ fn writeOmittedTags(base_tag: []const u8, target_tag: []const u8, tags: []const 
     for (tags) |tag| {
         if (std.mem.eql(u8, tag, base_tag) or std.mem.eql(u8, tag, target_tag)) continue;
         if (first) {
-            perfkit_output.eprint("[INFO] comparing {s} -> {s}; tags not shown: ", .{ target_tag, base_tag });
+            perfkit_output.eprint("[INFO] comparing {s} -> {s}; tags not shown: ", .{ base_tag, target_tag });
             first = false;
         } else {
             perfkit_output.eprint(", ", .{});
@@ -965,7 +967,7 @@ fn writeDiagnostics(writer: anytype, allocator: std.mem.Allocator, tag: []const 
     const major_faults = try medianField(allocator, rows, .major_pf);
     if (hidden_read != null and hidden_read.? >= 10 * 1024 * 1024) {
         try diagnosticNote(writer, &wrote, "[{s}] at least {d} B of potential mmap/non-read() disk reads detected; inspect Major Faults and madvise hints.", .{ tag, hidden_read.? });
-    } else if (physical_read != null and hidden_read != null and major_faults != null and physical_read.? >= 1024 and hidden_read.? == 0 and major_faults.? > 0) {
+    } else if (physical_read != null and hidden_read != null and major_faults != null and physical_read.? >= 1024 * 1024 and hidden_read.? == 0 and major_faults.? >= 100) {
         try diagnosticNote(writer, &wrote, "[{s}] {d} Major Faults and {d} B of physical reads; mmap reads may be masked by read() traffic.", .{ tag, major_faults.?, physical_read.? });
     }
     const dtlb_miss = try medianField(allocator, rows, .dtlb_miss_pct);
