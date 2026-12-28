@@ -29,6 +29,7 @@ pub const CollectOptions = struct {
     quiet_cmd: bool = false,
     verbose: bool = false,
     strace_io: bool = false,
+    strace_detail: bool = false,
     shell: bool = false,
     work_units: ?u64 = null,
     work_unit: ?[]const u8 = null,
@@ -132,6 +133,10 @@ fn parseCollectInto(opts: *CollectOptions, arg: []const u8, args: []const []cons
     } else if (std.mem.eql(u8, arg, "--strace-io")) {
         if (compare) return error.UnknownOption;
         opts.strace_io = true;
+    } else if (std.mem.eql(u8, arg, "--strace-detail")) {
+        if (compare) return error.UnknownOption;
+        opts.strace_detail = true;
+        opts.strace_io = true; // Detail mode implies strace io collection
     } else if (std.mem.eql(u8, arg, "--shell")) {
         if (!compare) return error.UnknownOption;
         opts.shell = true;
@@ -296,6 +301,23 @@ test "parse work units options" {
     const compare = try parseCompare(&compare_args);
     try std.testing.expectEqual(@as(?u64, 1000), compare.work_units);
     try std.testing.expectEqualStrings("ops", compare.work_unit.?);
+}
+
+test "parse strace detail option" {
+    const run_args = [_][]const u8{ "--strace-detail", "--", "echo", "hello" };
+    const run = try parseRun(&run_args);
+    try std.testing.expect(run.strace_detail);
+    try std.testing.expect(run.strace_io); // detail implies io
+
+    // Test that strace-detail is rejected in compare mode
+    const compare_args = [_][]const u8{ "--a", "true", "--b", "false", "--strace-detail" };
+    try std.testing.expectError(error.UnknownOption, parseCompare(&compare_args));
+
+    // Test strace-io alone does not set detail
+    const io_args = [_][]const u8{ "--strace-io", "--", "true" };
+    const io_run = try parseRun(&io_args);
+    try std.testing.expect(io_run.strace_io);
+    try std.testing.expect(!io_run.strace_detail);
 }
 
 test "parse analyze and exec" {

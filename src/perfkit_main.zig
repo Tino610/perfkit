@@ -114,6 +114,7 @@ fn printSubcommandHelp(command: []const u8) void {
             \\  --work-units N       number of work units for efficiency metrics
             \\  --work-unit NAME     unit name (e.g., records, requests)
             \\  --strace-io          collect strace syscall diagnostics
+            \\  --strace-detail      per-call latency stats (strace -T, higher overhead)
             \\  --no-perf            disable perf hardware counters
             \\  --quiet-cmd          discard target stdout/stderr
             \\

@@ -1315,11 +1315,17 @@ pub fn supportedStraceSyscalls(allocator: std.mem.Allocator) ![]const u8 {
     return join(allocator, supported.items, ',');
 }
 
-pub fn wrapStrace(allocator: std.mem.Allocator, command: []const []const u8, log_path: []const u8, wall: bool, events: []const u8) ![]const []const u8 {
+pub fn wrapStrace(allocator: std.mem.Allocator, command: []const []const u8, log_path: []const u8, wall: bool, events: []const u8, detail: bool) ![]const []const u8 {
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(allocator, &.{ "strace", "-f", "-c" });
-    if (wall) try argv.append(allocator, "-w");
-    try argv.appendSlice(allocator, &.{ "-S", "time", "-o", log_path, "-e", try std.fmt.allocPrint(allocator, "trace={s}", .{events}), "--" });
+    if (detail) {
+        // Use -T for per-call timestamps and durations instead of -c summary.
+        try argv.appendSlice(allocator, &.{ "strace", "-f", "-T", "-o", log_path });
+    } else {
+        try argv.appendSlice(allocator, &.{ "strace", "-f", "-c" });
+        if (wall) try argv.append(allocator, "-w");
+        try argv.appendSlice(allocator, &.{ "-S", "time", "-o", log_path });
+    }
+    try argv.appendSlice(allocator, &.{ "-e", try std.fmt.allocPrint(allocator, "trace={s}", .{events}), "--" });
     try argv.appendSlice(allocator, command);
     return argv.toOwnedSlice(allocator);
 }
@@ -2304,13 +2310,25 @@ fn printFullReport(row: *const perfkit_model.Row, strace_result: ?*const perfkit
         for (key_syscalls) |name| {
             if (result.get(name)) |entry| {
                 const avg_us = if (entry.calls > 0) entry.seconds * 1_000_000.0 / @as(f64, @floatFromInt(entry.calls)) else 0;
-                perfkit_output.print("  {s}: calls={d}, total={d:.4} s, avg={d:.2} us, errors={d}\n", .{
-                    name,
-                    entry.calls,
-                    entry.seconds,
-                    avg_us,
-                    entry.errors,
-                });
+                if (entry.max_seconds > 0) {
+                    // Detail mode: show min/avg/max latency.
+                    perfkit_output.print("  {s}: calls={d}, total={d:.4} s, avg={d:.2} us, min={d:.2} us, max={d:.2} us\n", .{
+                        name,
+                        entry.calls,
+                        entry.seconds,
+                        avg_us,
+                        entry.min_seconds * 1_000_000.0,
+                        entry.max_seconds * 1_000_000.0,
+                    });
+                } else {
+                    perfkit_output.print("  {s}: calls={d}, total={d:.4} s, avg={d:.2} us, errors={d}\n", .{
+                        name,
+                        entry.calls,
+                        entry.seconds,
+                        avg_us,
+                        entry.errors,
+                    });
+                }
             }
         }
         // Then show remaining entries.
@@ -2426,7 +2444,7 @@ fn runOne(
     }
     if (options.strace_io) {
         strace_path = try std.fmt.allocPrint(allocator, "{s}/perfkit_strace.log", .{log_tmp.path});
-        prepared = try perfkit_tools.wrapStrace(allocator, prepared, strace_path.?, options.strace_wall, options.strace_syscalls.?);
+        prepared = try perfkit_tools.wrapStrace(allocator, prepared, strace_path.?, options.strace_wall, options.strace_syscalls.?, options.strace_detail);
     }
     const load_before = try perfkit_env.loadAverage(allocator);
     const result = try executeViaExecutor(allocator, prepared, .{
@@ -3069,6 +3087,70 @@ test "StraceResult.get retrieves key syscall entries" {
     try std.testing.expect(result.get("nonexistent") == null);
 }
 
+test "parseStraceDetail parses strace -T output format" {
+    const input =
+        \\12:34:56.789012 read(3, "hello", 5) = 5 <0.000100>
+        \\12:34:56.789135 read(3, "world", 5) = 5 <0.000200>
+        \\12:34:56.789180 write(1, "hello", 5) = 5 <0.000050>
+        \\12:34:56.789200 futex(0x7f, FUTEX_WAIT, 1, NULL) = 0 <0.001000>
+        \\
+    ;
+    var result = try parseStraceDetail(std.testing.allocator, input);
+    defer result.deinit();
+
+    const read_entry = result.get("read").?;
+    try std.testing.expectEqual(@as(u64, 2), read_entry.calls);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0003), read_entry.seconds, 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0001), read_entry.min_seconds, 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0002), read_entry.max_seconds, 0.0001);
+
+    const write_entry = result.get("write").?;
+    try std.testing.expectEqual(@as(u64, 1), write_entry.calls);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.00005), write_entry.seconds, 0.0001);
+
+    const futex_entry = result.get("futex").?;
+    try std.testing.expectEqual(@as(u64, 1), futex_entry.calls);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.001), futex_entry.max_seconds, 0.0001);
+}
+
+test "parseStraceDetail handles edge cases" {
+    // Empty input
+    var empty_result = try parseStraceDetail(std.testing.allocator, "");
+    defer empty_result.deinit();
+    try std.testing.expectEqual(@as(usize, 0), empty_result.entries.count());
+
+    // Lines without duration markers should be skipped
+    const input =
+        \\12:34:56.789012 read(3, "hello", 5) = 5
+        \\12:34:56.789135 write(1, "world", 5) = 5 <0.000100>
+        \\
+    ;
+    var result = try parseStraceDetail(std.testing.allocator, input);
+    defer result.deinit();
+
+    // Only the line with <duration> should be parsed
+    try std.testing.expectEqual(@as(usize, 1), result.entries.count());
+    const write_entry = result.get("write").?;
+    try std.testing.expectEqual(@as(u64, 1), write_entry.calls);
+    try std.testing.expect(write_entry.min_seconds > 0);
+
+    // Multiple calls to same syscall accumulate correctly
+    const multi_input =
+        \\12:34:56.789012 futex(0x7f, FUTEX_WAIT, 1, NULL) = 0 <0.000100>
+        \\12:34:56.789135 futex(0x7f, FUTEX_WAIT, 1, NULL) = 0 <0.000300>
+        \\12:34:56.789180 futex(0x7f, FUTEX_WAIT, 1, NULL) = 0 <0.000200>
+        \\
+    ;
+    var multi_result = try parseStraceDetail(std.testing.allocator, multi_input);
+    defer multi_result.deinit();
+
+    const futex = multi_result.get("futex").?;
+    try std.testing.expectEqual(@as(u64, 3), futex.calls);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0006), futex.seconds, 0.0001); // 0.1+0.3+0.2 ms
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0001), futex.min_seconds, 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0003), futex.max_seconds, 0.0001);
+}
+
 pub const PerfResult = struct {
     counts: std.StringHashMap(f64),
     scope: []const u8 = "",
@@ -3189,6 +3271,8 @@ pub const Entry = struct {
     calls: u64 = 0,
     seconds: f64 = 0,
     errors: u64 = 0,
+    min_seconds: f64 = 0,
+    max_seconds: f64 = 0,
 };
 
 pub const StraceResult = struct {
@@ -3258,12 +3342,63 @@ pub fn parseStrace(allocator: std.mem.Allocator, input: []const u8) !StraceResul
     return result;
 }
 
+/// Parse strace -T output format. Each line looks like:
+///   12:34:56.789012 read(3, "hello", 5) = 5 <0.000123>
+/// Extract syscall name and per-call duration, then aggregate.
+pub fn parseStraceDetail(allocator: std.mem.Allocator, input: []const u8) !StraceResult {
+    var result = StraceResult{ .entries = std.StringHashMap(Entry).init(allocator) };
+    errdefer result.deinit();
+    var lines = std.mem.splitScalar(u8, input, '\n');
+    while (lines.next()) |line| {
+        // Find the duration in <...> at the end of the line.
+        const lt = std.mem.lastIndexOfScalar(u8, line, '<') orelse continue;
+        const gt = std.mem.lastIndexOfScalar(u8, line, '>') orelse continue;
+        if (gt <= lt) continue;
+        const duration_str = line[lt + 1 .. gt];
+        const duration = std.fmt.parseFloat(f64, duration_str) catch continue;
+
+        // Extract syscall name: text before the first '(' after the timestamp.
+        // Format: "HH:MM:SS.ffffff syscall_name(args...) = ret <duration>"
+        const space = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
+        const after_ts = line[space + 1 ..];
+        const paren = std.mem.indexOfScalar(u8, after_ts, '(') orelse continue;
+        const name = after_ts[0..paren];
+        if (name.len == 0) continue;
+
+        const key = try allocator.dupe(u8, name);
+        const entry = try result.entries.getOrPut(key);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = .{
+                .calls = 0,
+                .seconds = 0,
+                .errors = 0,
+                .min_seconds = duration,
+                .max_seconds = duration,
+            };
+        } else {
+            allocator.free(key);
+            entry.value_ptr.*.calls += 1;
+            entry.value_ptr.*.seconds += duration;
+            entry.value_ptr.*.min_seconds = @min(entry.value_ptr.*.min_seconds, duration);
+            entry.value_ptr.*.max_seconds = @max(entry.value_ptr.*.max_seconds, duration);
+            continue;
+        }
+        entry.value_ptr.*.calls = 1;
+        entry.value_ptr.*.seconds = duration;
+    }
+    return result;
+}
+
 pub fn readStrace(allocator: std.mem.Allocator, path: []const u8) !StraceResult {
     const input = io.readFileAlloc(allocator, path) catch |err| switch (err) {
         error.FileNotFound => return StraceResult{ .entries = std.StringHashMap(Entry).init(allocator) },
         else => return err,
     };
     defer allocator.free(input);
+    // Auto-detect format: strace -T output contains <duration> markers.
+    if (std.mem.indexOf(u8, input, "<0.") != null or std.mem.indexOf(u8, input, "<1.") != null) {
+        return parseStraceDetail(allocator, input);
+    }
     return parseStrace(allocator, input);
 }
 

@@ -731,6 +731,87 @@ test "filtering and table formatting" {
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "Wall") != null);
 }
 
+test "BottleneckKind labels" {
+    try std.testing.expectEqualStrings("CPU Bound", BottleneckKind.cpu_bound.label());
+    try std.testing.expectEqualStrings("Memory Bound", BottleneckKind.memory_bound.label());
+    try std.testing.expectEqualStrings("I/O Bound", BottleneckKind.io_bound.label());
+    try std.testing.expectEqualStrings("Lock Contention", BottleneckKind.lock_contention.label());
+    try std.testing.expectEqualStrings("Scheduling Contention", BottleneckKind.scheduling_contention.label());
+    try std.testing.expectEqualStrings("Other", BottleneckKind.other.label());
+}
+
+test "writeDiagnostics detects scheduling contention from involuntary CS" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var row = Row.init();
+    row.set(.tag, "test");
+    row.set(.invol_cs, "5000"); // High involuntary CS should trigger scheduling contention
+    row.set(.vol_cs, "100");
+    const rows = [_]Row{row};
+
+    var storage: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    _ = try writeDiagnostics(&writer, allocator, "test", &rows, null);
+    const output = writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, output, "Scheduling Contention") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "involuntary context switches") != null);
+}
+
+test "writeDiagnostics detects memory bound from LLC miss and major faults" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var row = Row.init();
+    row.set(.tag, "test");
+    row.set(.llc_miss_pct, "15.0"); // High LLC miss rate
+    row.set(.major_pf, "500"); // High major faults
+    const rows = [_]Row{row};
+
+    var storage: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    _ = try writeDiagnostics(&writer, allocator, "test", &rows, null);
+    const output = writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, output, "Memory Bound") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "LLC miss rate") != null);
+}
+
+test "writeDiagnostics detects IO bound from small reads" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var row = Row.init();
+    row.set(.tag, "test");
+    row.set(.syscr, "50000"); // Many read syscalls
+    row.set(.avg_read_bytes, "100"); // Small average read size
+    const rows = [_]Row{row};
+
+    var storage: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    _ = try writeDiagnostics(&writer, allocator, "test", &rows, null);
+    const output = writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, output, "I/O Bound") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "many small reads") != null);
+}
+
+test "writeDiagnostics detects CPU bound from high parallelism and IPC" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var row = Row.init();
+    row.set(.tag, "test");
+    row.set(.user_par, "0.90"); // High parallelism
+    row.set(.ipc, "2.5"); // High IPC
+    const rows = [_]Row{row};
+
+    var storage: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    _ = try writeDiagnostics(&writer, allocator, "test", &rows, null);
+    const output = writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, output, "CPU Bound") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "compute-bound") != null);
+}
+
 test "normal approximation and erfc reference values" {
     const allocator = std.testing.allocator;
     try std.testing.expectApproxEqAbs(@as(f64, 0.15729920705028513), erfcPositive(1.0), 1.0e-12);
@@ -946,43 +1027,89 @@ fn diagnosticNote(writer: anytype, wrote: *bool, comptime fmt: []const u8, args:
     try writer.print("  * " ++ fmt ++ "\n", args);
 }
 
+/// Diagnostic note with bottleneck category classification.
+fn categorizedNote(writer: anytype, wrote: *bool, kind: BottleneckKind, comptime fmt: []const u8, args: anytype) !void {
+    if (!wrote.*) {
+        try writer.writeAll("\n[Automatic diagnosis hints]\n");
+        wrote.* = true;
+    }
+    try writer.print("  * [{s}] " ++ fmt ++ "\n", .{kind.label()} ++ args);
+}
+
+/// Bottleneck categories for automatic diagnosis.
+pub const BottleneckKind = enum {
+    cpu_bound,
+    memory_bound,
+    io_bound,
+    lock_contention,
+    scheduling_contention,
+    other,
+
+    pub fn label(self: BottleneckKind) []const u8 {
+        return switch (self) {
+            .cpu_bound => "CPU Bound",
+            .memory_bound => "Memory Bound",
+            .io_bound => "I/O Bound",
+            .lock_contention => "Lock Contention",
+            .scheduling_contention => "Scheduling Contention",
+            .other => "Other",
+        };
+    }
+};
+
 fn writeDiagnostics(writer: anytype, allocator: std.mem.Allocator, tag: []const u8, rows: []const perfkit_model.Row, base_rows: ?[]const perfkit_model.Row) !bool {
     var wrote = false;
     const sys_pct = try medianField(allocator, rows, .sys_pct);
     if (sys_pct) |value| {
-        if (value >= 20.0) try diagnosticNote(writer, &wrote, "[{s}] Sys CPU share is {d:.1}%: kernel overhead looks high; check for hot syscalls, lock contention, or page faults with --strace-io.", .{ tag, value });
+        if (value >= 20.0) try categorizedNote(writer, &wrote, .lock_contention, "[{s}] Sys CPU share is {d:.1}%: kernel overhead looks high; check for hot syscalls, lock contention, or page faults with --strace-io.", .{ tag, value });
     }
     const avg_read = try medianField(allocator, rows, .avg_read_bytes);
     const syscr = try medianField(allocator, rows, .syscr);
     if (avg_read != null and syscr != null and syscr.? >= 10000 and avg_read.? < 16384) {
-        try diagnosticNote(writer, &wrote, "[{s}] many small reads: syscr={d}, avg per call only {d:.1} B; larger user-space buffers or sequential prefetch will help.", .{ tag, syscr.?, avg_read.? });
+        try categorizedNote(writer, &wrote, .io_bound, "[{s}] many small reads: syscr={d}, avg per call only {d:.1} B; larger user-space buffers or sequential prefetch will help.", .{ tag, syscr.?, avg_read.? });
     }
     const avg_write = try medianField(allocator, rows, .avg_write_bytes);
     const syscw = try medianField(allocator, rows, .syscw);
     if (avg_write != null and syscw != null and syscw.? >= 10000 and avg_write.? < 16384) {
-        try diagnosticNote(writer, &wrote, "[{s}] many small writes: syscw={d}, avg per call only {d:.1} B; consider batching buffered writes.", .{ tag, syscw.?, avg_write.? });
+        try categorizedNote(writer, &wrote, .io_bound, "[{s}] many small writes: syscw={d}, avg per call only {d:.1} B; consider batching buffered writes.", .{ tag, syscw.?, avg_write.? });
     }
     const hidden_read = try medianField(allocator, rows, .mmap_hidden_read_bytes);
     const physical_read = try medianField(allocator, rows, .phys_read_bytes);
     const major_faults = try medianField(allocator, rows, .major_pf);
     if (hidden_read != null and hidden_read.? >= 10 * 1024 * 1024) {
-        try diagnosticNote(writer, &wrote, "[{s}] at least {d} B of potential mmap/non-read() disk reads detected; inspect Major Faults and madvise hints.", .{ tag, hidden_read.? });
+        try categorizedNote(writer, &wrote, .memory_bound, "[{s}] at least {d} B of potential mmap/non-read() disk reads detected; inspect Major Faults and madvise hints.", .{ tag, hidden_read.? });
     } else if (physical_read != null and hidden_read != null and major_faults != null and physical_read.? >= 1024 * 1024 and hidden_read.? == 0 and major_faults.? >= 100) {
-        try diagnosticNote(writer, &wrote, "[{s}] {d} Major Faults and {d} B of physical reads; mmap reads may be masked by read() traffic.", .{ tag, major_faults.?, physical_read.? });
+        try categorizedNote(writer, &wrote, .memory_bound, "[{s}] {d} Major Faults and {d} B of physical reads; mmap reads may be masked by read() traffic.", .{ tag, major_faults.?, physical_read.? });
     }
     const dtlb_miss = try medianField(allocator, rows, .dtlb_miss_pct);
     const minor_faults = try medianField(allocator, rows, .minor_pf);
     if ((dtlb_miss != null and dtlb_miss.? >= 1.0) or (minor_faults != null and minor_faults.? >= 200000)) {
-        try diagnosticNote(writer, &wrote, "[{s}] heavy page-fault/TLB pressure (dTLB miss={d:.2}%, MinorPF={d}): consider THP/HugePages or reusing mappings.", .{ tag, dtlb_miss orelse 0.0, minor_faults orelse 0.0 });
+        try categorizedNote(writer, &wrote, .memory_bound, "[{s}] heavy page-fault/TLB pressure (dTLB miss={d:.2}%, MinorPF={d}): consider THP/HugePages or reusing mappings.", .{ tag, dtlb_miss orelse 0.0, minor_faults orelse 0.0 });
     }
     const logical_write = try medianField(allocator, rows, .wchar_bytes);
     const net_write = try medianField(allocator, rows, .net_write_bytes);
     if (logical_write != null and net_write != null and syscw != null and net_write.? > logical_write.? * 1.5 and net_write.? > 10 * 1024 * 1024) {
         if (net_write.? > (logical_write.? + syscw.? * 8192) * 1.2) {
-            try diagnosticNote(writer, &wrote, "[{s}] net-to-disk {d} B far exceeds logical write {d} B: probably mmap writes, not write() amplification.", .{ tag, net_write.?, logical_write.? });
+            try categorizedNote(writer, &wrote, .io_bound, "[{s}] net-to-disk {d} B far exceeds logical write {d} B: probably mmap writes, not write() amplification.", .{ tag, net_write.?, logical_write.? });
         } else {
-            try diagnosticNote(writer, &wrote, "[{s}] possible write amplification: logical write {d} B but net-to-disk {d} B; check fsync and random overwrites.", .{ tag, logical_write.?, net_write.? });
+            try categorizedNote(writer, &wrote, .io_bound, "[{s}] possible write amplification: logical write {d} B but net-to-disk {d} B; check fsync and random overwrites.", .{ tag, logical_write.?, net_write.? });
         }
+    }
+    // Scheduling contention: high involuntary context switches indicate preemption.
+    const invol_cs = try medianField(allocator, rows, .invol_cs);
+    if (invol_cs != null and invol_cs.? >= 1000) {
+        try categorizedNote(writer, &wrote, .scheduling_contention, "[{s}] high involuntary context switches ({d}): CPU scheduling contention or CPU oversubscription likely.", .{ tag, invol_cs.? });
+    }
+    // CPU bound: high user CPU percentage with high IPC indicates compute-bound.
+    const user_par = try medianField(allocator, rows, .user_par);
+    const ipc = try medianField(allocator, rows, .ipc);
+    if (user_par != null and ipc != null and user_par.? >= 0.8 and ipc.? >= 1.0) {
+        try categorizedNote(writer, &wrote, .cpu_bound, "[{s}] high parallel efficiency (user/wall={d:.2}x, IPC={d:.2}): compute-bound workload.", .{ tag, user_par.?, ipc.? });
+    }
+    // Memory bound: high LLC miss rate combined with high major faults.
+    const llc_miss_pct = try medianField(allocator, rows, .llc_miss_pct);
+    if (llc_miss_pct != null and llc_miss_pct.? >= 10.0 and major_faults != null and major_faults.? >= 100) {
+        try categorizedNote(writer, &wrote, .memory_bound, "[{s}] high LLC miss rate ({d:.1}%) with {d} major faults: memory-bandwidth or cache-capacity bound.", .{ tag, llc_miss_pct.?, major_faults.? });
     }
     const running = try medianField(allocator, rows, .perf_running_pct);
     if (running) |value| {
@@ -997,7 +1124,7 @@ fn writeDiagnostics(writer: anytype, allocator: std.mem.Allocator, tag: []const 
             const instruction_change = (target_instructions.? - base_instructions.?) / base_instructions.? * 100.0;
             const wall_change = (target_wall.? - base_wall.?) / base_wall.? * 100.0;
             if (instruction_change <= -10.0 and wall_change > -5.0) {
-                try diagnosticNote(writer, &wrote, "[compare diagnosis] instructions dropped {d:.1}% but wall changed only {d:.1}%: likely preemption noise, I/O blocking, or an untouched serial path.", .{ -instruction_change, wall_change });
+                try categorizedNote(writer, &wrote, .scheduling_contention, "[compare diagnosis] instructions dropped {d:.1}% but wall changed only {d:.1}%: likely preemption noise, I/O blocking, or an untouched serial path.", .{ -instruction_change, wall_change });
             }
         }
     }

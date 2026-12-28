@@ -95,6 +95,16 @@ When using `--strace-io`, the full report highlights key syscalls with call coun
 - **fsync/fdatasync**: sync operation latency
 - **mmap/open**: memory mapping and file access
 
+Use `--strace-detail` for per-call latency statistics (min/avg/max) using `strace -T`. This has higher overhead but provides detailed latency distribution:
+
+```bash
+zig-out/bin/perfkit run --strace-detail -v -- ./my_app
+# ...
+# [Strace Syscall Summary]
+#   futex: calls=100, total=0.5000 s, avg=5000.00 us, min=100.00 us, max=15000.00 us
+#   read: calls=200, total=0.1000 s, avg=500.00 us, min=50.00 us, max=2000.00 us
+```
+
 ### Compare two commands
 
 ```bash
@@ -115,6 +125,20 @@ zig-out/bin/perfkit analyze perfkit.csv --base before --target after
 ```
 
 The analyzer supports median/min/max summaries, median changes, Mann–Whitney significance testing, verdicts, environment and perf-scope warnings, outliers, and table or Markdown output.
+
+#### Automatic bottleneck diagnosis
+
+The analyzer automatically detects performance bottlenecks and categorizes them:
+
+| Category | Detection criteria | Example suggestion |
+|----------|-------------------|-------------------|
+| **CPU Bound** | High parallelism (user/wall >= 0.8x) with high IPC (>= 1.0) | Compute-bound workload |
+| **Memory Bound** | High LLC miss rate (>= 10%) with major faults (>= 100), or high page-fault/TLB pressure | Consider THP/HugePages |
+| **I/O Bound** | Many small reads/writes (syscr/syscw >= 10K, avg < 16KB), or write amplification | Larger buffers, batching |
+| **Lock Contention** | High sys CPU share (>= 20%) | Check hot syscalls, use --strace-io |
+| **Scheduling Contention** | High involuntary context switches (>= 1000), or instructions dropped but wall unchanged | Preemption noise or CPU oversubscription |
+
+Diagnostics appear in the `[Automatic diagnosis hints]` section of analysis output.
 
 ## CSV format
 
