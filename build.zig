@@ -43,4 +43,9 @@ pub fn build(b: *std.Build) void {
         const run_unit_tests = b.addRunArtifact(unit_tests);
         test_step.dependOn(&run_unit_tests.step);
     }
+
+    const integration_test = b.addSystemCommand(&.{ "python3", "tests/process_tree_cleanup.py" });
+    integration_test.addArtifactArg(exe);
+    const integration_step = b.step("test-integration", "Run process-tree integration tests");
+    integration_step.dependOn(&integration_test.step);
 }

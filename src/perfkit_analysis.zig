@@ -89,8 +89,35 @@ fn absolute(value: f64) f64 {
     return if (value < 0) -value else value;
 }
 
+fn normalizeZero(value: f64) f64 {
+    return if (value == 0) 0 else value;
+}
+
+/// Convert a wide intermediate to a finite display/calculation value.  In
+/// particular, do not let an overflowing intermediate become infinity or NaN.
+fn finiteF64(value: f128) ?f64 {
+    if (!std.math.isFinite(value)) return null;
+    const limit: f128 = std.math.floatMax(f64);
+    if (value > limit or value < -limit) return null;
+    const result: f64 = @floatCast(value);
+    if (!std.math.isFinite(result)) return null;
+    return normalizeZero(result);
+}
+
+fn medianPair(a: f64, b: f64) ?f64 {
+    if (!std.math.isFinite(a) or !std.math.isFinite(b)) return null;
+    // f128 can hold the sum of any two finite f64 values, unlike f64.
+    return finiteF64((@as(f128, a) + @as(f128, b)) / 2.0);
+}
+
+fn allFinite(values: []const f64) bool {
+    for (values) |value|
+        if (!std.math.isFinite(value)) return false;
+    return true;
+}
+
 pub fn minMax(values: []const f64) ?MinMax {
-    if (values.len == 0) return null;
+    if (values.len == 0 or !allFinite(values)) return null;
     var result = MinMax{ .min = values[0], .max = values[0] };
     for (values[1..]) |value| {
         if (value < result.min) result.min = value;
@@ -101,15 +128,15 @@ pub fn minMax(values: []const f64) ?MinMax {
 
 /// Return a summary with borrowed `values`.  The input slice is not modified.
 pub fn summarize(allocator: Allocator, values: []const f64) !?Stat {
-    if (values.len == 0) return null;
+    if (values.len == 0 or !allFinite(values)) return null;
     const sorted = try allocator.dupe(f64, values);
     defer allocator.free(sorted);
     std.mem.sort(f64, sorted, {}, lessFloat);
     const middle = sorted.len / 2;
     const med = if (sorted.len % 2 == 1)
-        sorted[middle]
+        normalizeZero(sorted[middle])
     else
-        (sorted[middle - 1] + sorted[middle]) / 2.0;
+        medianPair(sorted[middle - 1], sorted[middle]) orelse return null;
     return Stat{
         .n = values.len,
         .med = med,
@@ -129,8 +156,11 @@ pub fn medianValues(allocator: Allocator, values: []const f64) !?f64 {
 pub fn aggSeries(allocator: Allocator, rows: []const Row, field: Field) !?Stat {
     var values: std.ArrayList(f64) = .empty;
     errdefer values.deinit(allocator);
-    for (rows) |*row|
-        if (row.number(field)) |value| try values.append(allocator, value);
+    for (rows) |*row| {
+        if (row.number(field)) |value| {
+            if (std.math.isFinite(value)) try values.append(allocator, value);
+        }
+    }
     if (values.items.len == 0) {
         values.deinit(allocator);
         return null;
@@ -232,6 +262,7 @@ pub fn erfcPositive(x: f64) f64 {
 pub fn mannWhitneyP(allocator: Allocator, base_values: []const f64, target_values: []const f64) !f64 {
     const n_base = base_values.len;
     const n_target = target_values.len;
+    if (!allFinite(base_values) or !allFinite(target_values)) return std.math.nan(f64);
     if (n_base == 0 or n_target == 0) return 1.0;
     const total_n = n_base + n_target;
 
@@ -344,21 +375,63 @@ fn finishDelta(output: *std.Io.Writer.Allocating, mark: Mark) !Delta {
     };
 }
 
-fn writeChangeText(writer: anytype, base: Stat, target: Stat, kind: ValueKind) !void {
-    const diff = target.med - base.med;
-    if (base.med == 0) {
-        if (diff == 0) {
+fn significantPValue(p: f64) bool {
+    return std.math.isFinite(p) and p < 0.05;
+}
+
+const Change = struct {
+    diff: f128,
+    pct: ?f128,
+    baseline_zero: bool,
+};
+
+fn calculateChange(base: Stat, target: Stat) ?Change {
+    if (!std.math.isFinite(base.med) or !std.math.isFinite(target.med)) return null;
+    const base_wide: f128 = base.med;
+    const target_wide: f128 = target.med;
+    const diff = target_wide - base_wide;
+    const baseline_zero = base.med == 0;
+    const base_magnitude = if (base_wide < 0) -base_wide else base_wide;
+    const pct: ?f128 = if (baseline_zero) null else 100.0 * diff / base_magnitude;
+    if (pct) |value|
+        if (!std.math.isFinite(value)) return null;
+    return .{ .diff = diff, .pct = pct, .baseline_zero = baseline_zero };
+}
+
+fn percentageChange(base: f64, target: f64) ?f64 {
+    const change = calculateChange(.{ .med = base }, .{ .med = target }) orelse return null;
+    const pct = change.pct orelse return null;
+    return finiteF64(pct);
+}
+
+/// Write the change text and return false when the calculation cannot be
+/// represented as a finite value.
+fn writeChangeText(writer: anytype, change: Change, kind: ValueKind) !bool {
+    if (change.baseline_zero) {
+        if (change.diff == 0) {
             try writer.writeAll("0.0%");
-        } else {
-            if (diff > 0) try writer.writeByte('+');
-            try writeValue(writer, diff, kind);
-            try writer.writeAll(" (baseline is 0)");
+            return true;
         }
-        return;
+        const diff = finiteF64(change.diff) orelse {
+            try writer.writeAll("N/A");
+            return false;
+        };
+        if (diff > 0) try writer.writeByte('+');
+        try writeValue(writer, diff, kind);
+        try writer.writeAll(" (baseline is 0)");
+        return true;
     }
-    const pct = 100.0 * diff / absolute(base.med);
+    const pct_wide = change.pct orelse {
+        try writer.writeAll("N/A");
+        return false;
+    };
+    const pct = finiteF64(pct_wide) orelse {
+        try writer.writeAll("N/A");
+        return false;
+    };
     if (pct > 0) try writer.writeByte('+');
     try writer.print("{d:.1}%", .{pct});
+    return true;
 }
 
 /// Calculate the median change and its verdict mark.  The returned text is
@@ -382,21 +455,26 @@ pub fn calcDelta(
         return finishDelta(&output, .none);
     };
 
-    try writeChangeText(writer, base_stat, target_stat, kind);
-    const diff = target_stat.med - base_stat.med;
+    const change = calculateChange(base_stat, target_stat) orelse {
+        try writer.writeAll("N/A");
+        return finishDelta(&output, .none);
+    };
+    if (!try writeChangeText(writer, change, kind)) return finishDelta(&output, .none);
     const direction = lower_better orelse return finishDelta(&output, .none);
     if (@min(base_stat.n, target_stat.n) < 4) return finishDelta(&output, .insufficient);
-    if (diff == 0) return finishDelta(&output, .none);
+    if (change.diff == 0) return finishDelta(&output, .none);
     if (base_stat.values.len == 0 or target_stat.values.len == 0) return finishDelta(&output, .insignificant);
     // For zero baseline, skip the percentage threshold (cannot compute pct) but
     // still run sample count and Mann-Whitney significance checks.
-    if (base_stat.med != 0) {
-        const pct = 100.0 * diff / absolute(base_stat.med);
+    if (change.pct) |pct_wide| {
+        const pct = finiteF64(pct_wide) orelse return finishDelta(&output, .none);
         if (absolute(pct) < 3.0) return finishDelta(&output, .none);
     }
     const p = try mannWhitneyP(allocator, base_stat.values, target_stat.values);
-    if (p >= 0.05) return finishDelta(&output, .insignificant);
-    const improved = (diff < 0) == direction;
+    // NaN compares false to every threshold.  Treat it (and infinity) as an
+    // inconclusive result rather than accidentally declaring a winner.
+    if (!significantPValue(p)) return finishDelta(&output, .insignificant);
+    const improved = (change.diff < 0) == direction;
     return finishDelta(&output, if (improved) .improved else .regressed);
 }
 
@@ -410,26 +488,22 @@ pub fn writeDelta(writer: anytype, delta: *const Delta) !void {
     }
 }
 
-fn roundHalfEven(value: f64) f64 {
-    const lower = @floor(value);
-    const fraction = value - lower;
-    if (fraction < 0.5) return lower;
-    if (fraction > 0.5) return lower + 1.0;
-    const integer: u64 = @intFromFloat(lower);
-    return if (integer % 2 == 0) lower else lower + 1.0;
-}
-
-fn writeUnsigned(writer: anytype, value: f64, rounded: bool) !void {
-    const whole: u64 = if (rounded)
-        @intFromFloat(roundHalfEven(value))
-    else
-        @intFromFloat(@trunc(value));
-    try writer.print("{d}", .{whole});
+fn writeNumber(writer: anytype, value: f64) !void {
+    if (!std.math.isFinite(value)) {
+        try writer.writeAll("N/A");
+        return;
+    }
+    try writer.print("{d}", .{normalizeZero(value)});
 }
 
 fn writeBytes(value: f64, writer: anytype) !void {
-    const sign = if (value < 0) "-" else "";
-    const magnitude = absolute(value);
+    if (!std.math.isFinite(value)) {
+        try writer.writeAll("N/A");
+        return;
+    }
+    const normalized = normalizeZero(value);
+    const sign = if (normalized < 0) "-" else "";
+    const magnitude = absolute(normalized);
     const units = [_][]const u8{ "GiB", "MiB", "KiB" };
     const divisors = [_]f64{ 1024.0 * 1024.0 * 1024.0, 1024.0 * 1024.0, 1024.0 };
     for (units, divisors) |unit, divisor| {
@@ -439,13 +513,18 @@ fn writeBytes(value: f64, writer: anytype) !void {
         }
     }
     try writer.writeAll(sign);
-    try writeUnsigned(writer, magnitude, false);
+    try writeNumber(writer, magnitude);
     try writer.writeAll(" B");
 }
 
 fn writeCount(value: f64, writer: anytype) !void {
-    const sign = if (value < 0) "-" else "";
-    const magnitude = absolute(value);
+    if (!std.math.isFinite(value)) {
+        try writer.writeAll("N/A");
+        return;
+    }
+    const normalized = normalizeZero(value);
+    const sign = if (normalized < 0) "-" else "";
+    const magnitude = absolute(normalized);
     const units = [_][]const u8{ "G", "M", "K" };
     const divisors = [_]f64{ 1.0e9, 1.0e6, 1.0e3 };
     for (units, divisors) |unit, divisor| {
@@ -455,7 +534,7 @@ fn writeCount(value: f64, writer: anytype) !void {
         }
     }
     try writer.writeAll(sign);
-    try writeUnsigned(writer, magnitude, true);
+    try writeNumber(writer, magnitude);
 }
 
 /// Format one optional value using the same display kinds as the report.
@@ -464,15 +543,26 @@ pub fn writeValue(writer: anytype, optional_value: ?f64, kind: ValueKind) !void 
         try writer.writeAll("N/A");
         return;
     };
+    if (!std.math.isFinite(value)) {
+        try writer.writeAll("N/A");
+        return;
+    }
+    const normalized = normalizeZero(value);
     switch (kind) {
-        .s => try writer.print("{d:.3} s", .{value}),
-        .pct => try writer.print("{d:.2}%", .{value}),
-        .x => try writer.print("{d:.2}x", .{value}),
-        .f3 => try writer.print("{d:.3}", .{value}),
-        .bytes => try writeBytes(value, writer),
-        .kb => try writeBytes(value * 1024.0, writer),
-        .cnt => try writeCount(value, writer),
-        .number => try writer.print("{d:.2}", .{value}),
+        .s => try writer.print("{d:.3} s", .{normalized}),
+        .pct => try writer.print("{d:.2}%", .{normalized}),
+        .x => try writer.print("{d:.2}x", .{normalized}),
+        .f3 => try writer.print("{d:.3}", .{normalized}),
+        .bytes => try writeBytes(normalized, writer),
+        .kb => {
+            const bytes = finiteF64(@as(f128, normalized) * 1024.0) orelse {
+                try writer.writeAll("N/A");
+                return;
+            };
+            try writeBytes(bytes, writer);
+        },
+        .cnt => try writeCount(normalized, writer),
+        .number => try writer.print("{d:.2}", .{normalized}),
     }
 }
 
@@ -492,6 +582,10 @@ pub fn writeStatCell(writer: anytype, optional_stat: ?Stat, kind: ValueKind) !vo
         try writer.writeAll("N/A");
         return;
     };
+    if (!std.math.isFinite(stat.med) or !std.math.isFinite(stat.min) or !std.math.isFinite(stat.max)) {
+        try writer.writeAll("N/A");
+        return;
+    }
     if (stat.n == 1 or isClose(stat.min, stat.max)) {
         try writeValue(writer, stat.med, kind);
         return;
@@ -516,9 +610,16 @@ pub const FilterOptions = struct {
     include_strace: bool = false,
 };
 
+fn hasFailedExit(row: *const Row) bool {
+    return switch (row.exitStatus()) {
+        .failure => true,
+        .missing, .success => false,
+    };
+}
+
 pub fn includeRow(row: *const Row, options: FilterOptions) bool {
     if (!options.include_strace and row.isStrace()) return false;
-    if (!options.include_failed and !row.isSuccessful()) return false;
+    if (!options.include_failed and hasFailedExit(row)) return false;
     return true;
 }
 
@@ -929,9 +1030,9 @@ test "aggregation owns values and formatting helpers work" {
     const count = try fmtValue(allocator, 1500, .cnt);
     defer allocator.free(count);
     try std.testing.expectEqualStrings("1.50 K", count);
-    const rounded_count = try fmtValue(allocator, 2.5, .cnt);
-    defer allocator.free(rounded_count);
-    try std.testing.expectEqualStrings("2", rounded_count);
+    const fractional_count = try fmtValue(allocator, 2.5, .cnt);
+    defer allocator.free(fractional_count);
+    try std.testing.expectEqualStrings("2.5", fractional_count);
     const cell = try fmtCell(allocator, stat, .s);
     defer allocator.free(cell);
     try std.testing.expectEqualStrings("2.000 s [1.500 s–2.500 s]", cell);
@@ -1049,11 +1150,40 @@ fn writeEnvironmentMismatch(writer: anytype, base_rows: []const perfkit_model.Ro
     }
 }
 
+fn rowHasPerfMetric(row: *const perfkit_model.Row) bool {
+    if (row.get(.perf_scope).len != 0) return true;
+    inline for (ANALYSIS_METRICS) |metric| {
+        if (isPerfScoped(metric.column) and row.number(metric.column) != null) return true;
+    }
+    // Raw counter and tracepoint fields are perf-scoped too, even when they
+    // are not displayed as analysis metrics.
+    const other_perf_fields = [_]perfkit_model.Field{
+        .perf_running_pct,
+        .llc_loads,
+        .llc_misses,
+        .dtlb_loads,
+        .dtlb_misses,
+        .branches,
+        .branch_misses,
+        .tp_syscalls_total,
+        .tp_mmap,
+        .tp_munmap,
+        .tp_madvise,
+        .tp_sync,
+        .tp_page_cache_add,
+        .tp_block_rq_issue,
+    };
+    for (other_perf_fields) |field| {
+        if (row.number(field) != null) return true;
+    }
+    return false;
+}
+
 fn differentPerfScopes(allocator: std.mem.Allocator, base_rows: []const perfkit_model.Row, target_rows: []const perfkit_model.Row) !bool {
     var scopes: std.ArrayList([]const u8) = .empty;
     for ([_][]const perfkit_model.Row{ base_rows, target_rows }) |rows| {
         for (rows) |row| {
-            if (row.number(.instructions) == null) continue;
+            if (!rowHasPerfMetric(&row)) continue;
             const scope = if (row.get(.perf_scope).len == 0) "unknown" else row.get(.perf_scope);
             var seen = false;
             for (scopes.items) |existing| {
@@ -1072,6 +1202,15 @@ fn medianField(allocator: std.mem.Allocator, rows: []const perfkit_model.Row, fi
     const stat = try analysis.aggSeries(allocator, rows, field);
     if (stat) |value| return value.med;
     return null;
+}
+
+fn allZeroWithFullCoverage(rows: []const perfkit_model.Row, field: perfkit_model.Field) bool {
+    if (rows.len == 0) return false;
+    for (rows) |*row| {
+        const value = row.number(field) orelse return false;
+        if (!std.math.isFinite(value) or value != 0) return false;
+    }
+    return true;
 }
 
 fn writeOutliers(writer: anytype, allocator: std.mem.Allocator, tag: []const u8, rows: []const perfkit_model.Row, header_written: *bool) !void {
@@ -1166,7 +1305,8 @@ pub const BottleneckKind = enum {
 };
 
 fn writeDiagnostics(writer: anytype, allocator: std.mem.Allocator, tag: []const u8, rows: []const perfkit_model.Row, base_rows: ?[]const perfkit_model.Row) !bool {
-    var wrote = false;
+    var wrote_generic = false;
+    var wrote_suspected = false;
 
     // Collect all metrics needed for multi-metric joint judgment.
     const sys_pct = try medianField(allocator, rows, .sys_pct);
@@ -1190,32 +1330,26 @@ fn writeDiagnostics(writer: anytype, allocator: std.mem.Allocator, tag: []const 
 
     // === Lock Contention: multi-metric judgment ===
     // High sys CPU + high involuntary CS + (optionally high futex calls with strace)
-    if (sys_pct != null and invol_cs != null) {
-        const sys_val = sys_pct.?;
-        const invol_val = invol_cs.?;
-        if (sys_val >= 20.0 and invol_val >= 500) {
-            try suspectedNote(writer, &wrote, .lock_contention, .high,
-                "sys_pct={d:.1}%, invol_cs={d}", .{ sys_val, invol_val },
-                "check for lock contention or hot syscalls with --strace-io", .{});
-        } else if (sys_val >= 20.0) {
-            try suspectedNote(writer, &wrote, .lock_contention, .low,
-                "sys_pct={d:.1}%", .{sys_val},
-                "high sys CPU may come from syscalls, memory management, or filesystem; use --strace-io for details", .{});
+    if (sys_pct) |sys_val| {
+        if (sys_val >= 20.0) {
+            if (invol_cs != null and invol_cs.? >= 500) {
+                try suspectedNote(writer, &wrote_suspected, .lock_contention, .high, "sys_pct={d:.1}%, invol_cs={d}", .{ sys_val, invol_cs.? }, "check for lock contention or hot syscalls with --strace-io", .{});
+            } else {
+                // The low-confidence fallback does not require context-switch data.
+                try suspectedNote(writer, &wrote_suspected, .lock_contention, .low, "sys_pct={d:.1}%", .{sys_val}, "high sys CPU may come from syscalls, memory management, or filesystem; use --strace-io for details", .{});
+            }
         }
     }
 
     // === Scheduling Contention: involuntary CS + low parallelism ===
-    if (invol_cs != null and user_par != null) {
-        const invol_val = invol_cs.?;
-        const par_val = user_par.?;
-        if (invol_val >= 1000 and par_val < 0.5) {
-            try suspectedNote(writer, &wrote, .scheduling_contention, .high,
-                "invol_cs={d}, user/wall={d:.2}x", .{ invol_val, par_val },
-                "CPU scheduling contention or oversubscription likely", .{});
-        } else if (invol_val >= 1000) {
-            try suspectedNote(writer, &wrote, .scheduling_contention, .medium,
-                "invol_cs={d}", .{invol_val},
-                "high involuntary context switches indicate preemption", .{});
+    if (invol_cs) |invol_val| {
+        if (invol_val >= 1000) {
+            if (user_par != null and user_par.? < 0.5) {
+                try suspectedNote(writer, &wrote_suspected, .scheduling_contention, .high, "invol_cs={d}, user/wall={d:.2}x", .{ invol_val, user_par.? }, "CPU scheduling contention or oversubscription likely", .{});
+            } else {
+                // High involuntary CS is useful evidence even without parallelism.
+                try suspectedNote(writer, &wrote_suspected, .scheduling_contention, .medium, "invol_cs={d}", .{invol_val}, "high involuntary context switches indicate preemption", .{});
+            }
         }
     }
 
@@ -1224,42 +1358,38 @@ fn writeDiagnostics(writer: anytype, allocator: std.mem.Allocator, tag: []const 
         const llc_val = llc_miss_pct.?;
         const major_val = major_faults.?;
         if (llc_val >= 10.0 and major_val >= 100) {
-            try suspectedNote(writer, &wrote, .memory_bound, .high,
-                "llc_miss_pct={d:.1}%, major_pf={d}", .{ llc_val, major_val },
-                "memory-bandwidth or cache-capacity bound; consider THP/HugePages", .{});
+            try suspectedNote(writer, &wrote_suspected, .memory_bound, .high, "llc_miss_pct={d:.1}%, major_pf={d}", .{ llc_val, major_val }, "memory-bandwidth or cache-capacity bound; consider THP/HugePages", .{});
         }
     }
+    const dtlb_high = if (dtlb_miss_pct) |value| value >= 1.0 else false;
+    const minor_high = if (minor_faults) |value| value >= 200000 else false;
     if (dtlb_miss_pct != null and minor_faults != null) {
-        const dtlb_val = dtlb_miss_pct.?;
-        const minor_val = minor_faults.?;
-        if (dtlb_val >= 1.0 or minor_val >= 200000) {
-            try suspectedNote(writer, &wrote, .memory_bound, .medium,
-                "dtlb_miss_pct={d:.2}%, minor_pf={d}", .{ dtlb_val, minor_val },
-                "heavy page-fault/TLB pressure; consider THP/HugePages", .{});
+        if (dtlb_high or minor_high) {
+            try suspectedNote(writer, &wrote_suspected, .memory_bound, .medium, "dtlb_miss_pct={d:.2}%, minor_pf={d}", .{ dtlb_miss_pct.?, minor_faults.? }, "heavy page-fault/TLB pressure; consider THP/HugePages", .{});
         }
+    } else if (dtlb_high) {
+        // TLB pressure is sufficient evidence without a minor-fault value.
+        try suspectedNote(writer, &wrote_suspected, .memory_bound, .medium, "dtlb_miss_pct={d:.2}%", .{dtlb_miss_pct.?}, "heavy page-fault/TLB pressure; consider THP/HugePages", .{});
+    } else if (minor_high) {
+        // Likewise, a high minor-fault count stands on its own.
+        try suspectedNote(writer, &wrote_suspected, .memory_bound, .medium, "minor_pf={d}", .{minor_faults.?}, "heavy page-fault/TLB pressure; consider THP/HugePages", .{});
     }
 
     // === New metric-based diagnostics ===
     // Scheduling contention: high runqueue wait time
     if (runqueue_wait_ns != null and runqueue_wait_ns.? >= 100_000_000) { // >= 100ms
         const wait_s = runqueue_wait_ns.? / std.time.ns_per_s;
-        try suspectedNote(writer, &wrote, .scheduling_contention, .medium,
-            "runqueue_wait={d:.2} s", .{wait_s},
-            "high CPU runqueue wait indicates scheduling contention or CPU oversubscription", .{});
+        try suspectedNote(writer, &wrote_suspected, .scheduling_contention, .medium, "runqueue_wait={d:.2} s", .{wait_s}, "high CPU runqueue wait indicates scheduling contention or CPU oversubscription", .{});
     }
 
     // Memory pressure: high swap usage
     if (vm_swap_kb != null and vm_swap_kb.? >= 102400) { // >= 100 MB
-        try suspectedNote(writer, &wrote, .memory_bound, .medium,
-            "vm_swap={d} KiB", .{vm_swap_kb.?},
-            "significant swap usage indicates memory pressure; consider reducing memory footprint", .{});
+        try suspectedNote(writer, &wrote_suspected, .memory_bound, .medium, "vm_swap={d} KiB", .{vm_swap_kb.?}, "significant swap usage indicates memory pressure; consider reducing memory footprint", .{});
     }
 
     // Memory growth: large memory growth may indicate a leak
     if (memory_growth_kb != null and memory_growth_kb.? >= 51200) { // >= 50 MB
-        try suspectedNote(writer, &wrote, .memory_bound, .low,
-            "memory_growth={d} KiB", .{memory_growth_kb.?},
-            "large memory growth may indicate a memory leak; check allocation patterns", .{});
+        try suspectedNote(writer, &wrote_suspected, .memory_bound, .low, "memory_growth={d} KiB", .{memory_growth_kb.?}, "large memory growth may indicate a memory leak; check allocation patterns", .{});
     }
 
     // Parallelism efficiency: thread CPU time vs wall time
@@ -1269,9 +1399,7 @@ fn writeDiagnostics(writer: anytype, allocator: std.mem.Allocator, tag: []const 
             const thread_cpu_s = thread_cpu_us.? / 1_000_000.0;
             const parallelism = thread_cpu_s / wall_s.?;
             if (parallelism >= 2.0) {
-                try suspectedNote(writer, &wrote, .cpu_bound, .medium,
-                    "thread_cpu/wall={d:.2}x", .{parallelism},
-                    "high thread-level parallelism indicates multi-threaded compute workload", .{});
+                try suspectedNote(writer, &wrote_suspected, .cpu_bound, .medium, "thread_cpu/wall={d:.2}x", .{parallelism}, "high thread-level parallelism indicates multi-threaded compute workload", .{});
             }
         }
     }
@@ -1281,25 +1409,19 @@ fn writeDiagnostics(writer: anytype, allocator: std.mem.Allocator, tag: []const 
         const syscr_val = syscr.?;
         const avg_val = avg_read.?;
         if (syscr_val >= 10000 and avg_val < 16384) {
-            try suspectedNote(writer, &wrote, .io_bound, .high,
-                "syscr={d}, avg_read={d:.1} B", .{ syscr_val, avg_val },
-                "many small reads; larger user-space buffers or sequential prefetch will help", .{});
+            try suspectedNote(writer, &wrote_suspected, .io_bound, .high, "syscr={d}, avg_read={d:.1} B", .{ syscr_val, avg_val }, "many small reads; larger user-space buffers or sequential prefetch will help", .{});
         }
     }
     if (syscw != null and avg_write != null) {
         const syscw_val = syscw.?;
         const avg_val = avg_write.?;
         if (syscw_val >= 10000 and avg_val < 16384) {
-            try suspectedNote(writer, &wrote, .io_bound, .high,
-                "syscw={d}, avg_write={d:.1} B", .{ syscw_val, avg_val },
-                "many small writes; consider batching buffered writes", .{});
+            try suspectedNote(writer, &wrote_suspected, .io_bound, .high, "syscw={d}, avg_write={d:.1} B", .{ syscw_val, avg_val }, "many small writes; consider batching buffered writes", .{});
         }
     }
     // I/O wait: high blkio delay
     if (blkio_delay != null and blkio_delay.? >= 0.1) {
-        try suspectedNote(writer, &wrote, .io_bound, .medium,
-            "blkio_delay={d:.4} s", .{blkio_delay.?},
-            "significant block I/O wait; check disk I/O patterns", .{});
+        try suspectedNote(writer, &wrote_suspected, .io_bound, .medium, "blkio_delay={d:.4} s", .{blkio_delay.?}, "significant block I/O wait; check disk I/O patterns", .{});
     }
 
     // === CPU Bound: high parallelism + high IPC ===
@@ -1307,9 +1429,7 @@ fn writeDiagnostics(writer: anytype, allocator: std.mem.Allocator, tag: []const 
         const par_val = user_par.?;
         const ipc_val = ipc.?;
         if (par_val >= 0.8 and ipc_val >= 1.0) {
-            try suspectedNote(writer, &wrote, .cpu_bound, .high,
-                "user/wall={d:.2}x, IPC={d:.2}", .{ par_val, ipc_val },
-                "compute-bound workload", .{});
+            try suspectedNote(writer, &wrote_suspected, .cpu_bound, .high, "user/wall={d:.2}x, IPC={d:.2}", .{ par_val, ipc_val }, "compute-bound workload", .{});
         }
     }
 
@@ -1322,13 +1442,9 @@ fn writeDiagnostics(writer: anytype, allocator: std.mem.Allocator, tag: []const 
         const syscw_val = syscw.?;
         if (net_val > logical_val * 1.5 and net_val > 10 * 1024 * 1024) {
             if (net_val > (logical_val + syscw_val * 8192) * 1.2) {
-                try suspectedNote(writer, &wrote, .io_bound, .medium,
-                    "net_write={d} B, logical_write={d} B", .{ net_val, logical_val },
-                    "probably mmap writes, not write() amplification", .{});
+                try suspectedNote(writer, &wrote_suspected, .io_bound, .medium, "net_write={d} B, logical_write={d} B", .{ net_val, logical_val }, "probably mmap writes, not write() amplification", .{});
             } else {
-                try suspectedNote(writer, &wrote, .io_bound, .medium,
-                    "net_write={d} B, logical_write={d} B", .{ net_val, logical_val },
-                    "possible write amplification; check fsync and random overwrites", .{});
+                try suspectedNote(writer, &wrote_suspected, .io_bound, .medium, "net_write={d} B, logical_write={d} B", .{ net_val, logical_val }, "possible write amplification; check fsync and random overwrites", .{});
             }
         }
     }
@@ -1336,15 +1452,13 @@ fn writeDiagnostics(writer: anytype, allocator: std.mem.Allocator, tag: []const 
     // === mmap hidden reads ===
     const hidden_read = try medianField(allocator, rows, .mmap_hidden_read_bytes);
     if (hidden_read != null and hidden_read.? >= 10 * 1024 * 1024) {
-        try suspectedNote(writer, &wrote, .memory_bound, .medium,
-            "mmap_hidden_read={d} B", .{hidden_read.?},
-            "potential mmap/non-read() disk reads; inspect Major Faults and madvise hints", .{});
+        try suspectedNote(writer, &wrote_suspected, .memory_bound, .medium, "mmap_hidden_read={d} B", .{hidden_read.?}, "potential mmap/non-read() disk reads; inspect Major Faults and madvise hints", .{});
     }
 
     // === Hardware counters running low ===
     const running = try medianField(allocator, rows, .perf_running_pct);
     if (running) |value| {
-        if (value < 90.0) try diagnosticNote(writer, &wrote, "[{s}] hardware counters running only {d:.1}%: hardware metrics are estimates.", .{ tag, value });
+        if (value < 90.0) try diagnosticNote(writer, &wrote_generic, "[{s}] hardware counters running only {d:.1}%: hardware metrics are estimates.", .{ tag, value });
     }
 
     // === A/B comparison diagnosis ===
@@ -1354,16 +1468,14 @@ fn writeDiagnostics(writer: anytype, allocator: std.mem.Allocator, tag: []const 
         const base_wall = try medianField(allocator, base, .wall_s);
         const target_wall = try medianField(allocator, rows, .wall_s);
         if (base_instructions != null and target_instructions != null and base_wall != null and target_wall != null and base_instructions.? > 0 and base_wall.? > 0) {
-            const instruction_change = (target_instructions.? - base_instructions.?) / base_instructions.? * 100.0;
-            const wall_change = (target_wall.? - base_wall.?) / base_wall.? * 100.0;
-            if (instruction_change <= -10.0 and wall_change > -5.0) {
-                try suspectedNote(writer, &wrote, .scheduling_contention, .medium,
-                    "instructions {d:.1}%, wall {d:.1}%", .{ instruction_change, wall_change },
-                    "likely preemption noise, I/O blocking, or an untouched serial path", .{});
+            const instruction_change = percentageChange(base_instructions.?, target_instructions.?);
+            const wall_change = percentageChange(base_wall.?, target_wall.?);
+            if (instruction_change != null and wall_change != null and instruction_change.? <= -10.0 and wall_change.? > -5.0) {
+                try suspectedNote(writer, &wrote_suspected, .scheduling_contention, .medium, "instructions {d:.1}%, wall {d:.1}%", .{ instruction_change.?, wall_change.? }, "likely preemption noise, I/O blocking, or an untouched serial path", .{});
             }
         }
     }
-    return wrote;
+    return wrote_generic or wrote_suspected;
 }
 
 fn tagExists(tags: []const []const u8, tag: []const u8) bool {
@@ -1384,12 +1496,14 @@ pub fn analyze(backing_allocator: std.mem.Allocator, options: perfkit_cli.Analyz
     var skipped_strace: usize = 0;
     var failed: std.StringHashMap(usize) = .init(allocator);
     defer failed.deinit();
+    var unknown_exit: usize = 0;
     for (data.rows) |*row| {
         if (!options.include_strace and row.isStrace()) {
             skipped_strace += 1;
             continue;
         }
-        if (!options.include_failed and !row.isSuccessful()) {
+        if (row.exitStatus() == .missing) unknown_exit += 1;
+        if (!options.include_failed and hasFailedExit(row)) {
             const tag = row.get(.tag);
             const entry = try failed.getOrPut(tag);
             if (!entry.found_existing) entry.value_ptr.* = 0;
@@ -1409,6 +1523,9 @@ pub fn analyze(backing_allocator: std.mem.Allocator, options: perfkit_cli.Analyz
             perfkit_output.eprint("{s}={d}", .{ entry.key_ptr.*, entry.value_ptr.* });
         }
         perfkit_output.eprint(" (add --include-failed to include).\n", .{});
+    }
+    if (unknown_exit != 0) {
+        perfkit_output.eprint("[WARN] included {d} records with missing or invalid exit_code; their status is unknown\n", .{unknown_exit});
     }
     const tags = try uniqueTags(allocator, filtered_rows.items);
     if (tags.len == 0) {
@@ -1510,9 +1627,9 @@ pub fn analyze(backing_allocator: std.mem.Allocator, options: perfkit_cli.Analyz
         const base_stat = try analysis.aggSeries(allocator, base_rows.items, metric.column);
         const target_stat = if (do_delta) try analysis.aggSeries(allocator, target_rows.items, metric.column) else null;
         if (base_stat == null and target_stat == null) continue;
-        const base_zero = if (base_stat) |stat| stat.min == 0 and stat.max == 0 else false;
-        const target_zero = if (target_stat) |stat| stat.min == 0 and stat.max == 0 else false;
-        if (!options.all and base_stat != null and (!do_delta or target_stat != null) and base_zero and (!do_delta or target_zero)) {
+        const base_zero = allZeroWithFullCoverage(base_rows.items, metric.column);
+        const target_zero = if (do_delta) allZeroWithFullCoverage(target_rows.items, metric.column) else false;
+        if (!options.all and base_zero and (!do_delta or target_zero)) {
             try zero_labels.append(allocator, metric.label);
             continue;
         }
@@ -1557,7 +1674,189 @@ pub fn analyze(backing_allocator: std.mem.Allocator, options: perfkit_cli.Analyz
     _ = try writeDiagnostics(&report.writer, allocator, if (do_delta) target_tag else base_tag, if (do_delta) target_rows.items else base_rows.items, if (do_delta and !scope_mismatch) base_rows.items else null);
 
     const text = try report.toOwnedSlice();
-    perfkit_output.writeAll(1, text);
+    try perfkit_output.writeAll(1, text);
+}
+
+test "nonfinite samples are rejected and cannot produce verdicts" {
+    const allocator = std.testing.allocator;
+    const valid = [_]f64{ 1, 2, 3, 4 };
+    const nan_values = [_]f64{ 1, std.math.nan(f64), 3, 4 };
+    const inf_values = [_]f64{ 1, std.math.inf(f64), 3, 4 };
+    const invalid_samples = [_][]const f64{ &nan_values, &inf_values };
+    for (invalid_samples) |invalid| {
+        try std.testing.expect((try summarize(allocator, invalid)) == null);
+        try std.testing.expect(minMax(invalid) == null);
+        try std.testing.expect(std.math.isNan(try mannWhitneyP(allocator, invalid, &valid)));
+        try std.testing.expect(std.math.isNan(try mannWhitneyP(allocator, &.{}, invalid)));
+    }
+
+    const base = Stat{ .n = 4, .med = 1, .values = &valid };
+    const target = Stat{ .n = 4, .med = 5, .values = &nan_values };
+    var delta = try calcDelta(allocator, base, target, true, .number);
+    defer delta.deinit();
+    try std.testing.expect(delta.mark != .improved and delta.mark != .regressed);
+}
+
+test "fractional byte and count formatting is preserved" {
+    const allocator = std.testing.allocator;
+    const count_half = try fmtValue(allocator, 0.5, .cnt);
+    defer allocator.free(count_half);
+    try std.testing.expectEqualStrings("0.5", count_half);
+    const count_large = try fmtValue(allocator, 999.5, .cnt);
+    defer allocator.free(count_large);
+    try std.testing.expectEqualStrings("999.5", count_large);
+    const bytes_half = try fmtValue(allocator, 0.5, .bytes);
+    defer allocator.free(bytes_half);
+    try std.testing.expectEqualStrings("0.5 B", bytes_half);
+    const bytes_large = try fmtValue(allocator, 999.5, .bytes);
+    defer allocator.free(bytes_large);
+    try std.testing.expectEqualStrings("999.5 B", bytes_large);
+}
+
+test "overflow-safe median, delta, and output normalization" {
+    const allocator = std.testing.allocator;
+    const max = std.math.floatMax(f64);
+    const high_values = [_]f64{ max, max };
+    const high = (try summarize(allocator, &high_values)).?;
+    try std.testing.expectEqual(max, high.med);
+
+    const mixed_values = [_]f64{ -max, max };
+    const mixed = (try summarize(allocator, &mixed_values)).?;
+    try std.testing.expectEqual(@as(f64, 0), mixed.med);
+
+    const sample = [_]f64{ 1, 1, 1, 1 };
+    const base = Stat{ .n = 4, .med = -max, .min = -max, .max = -max, .values = &sample };
+    const target = Stat{ .n = 4, .med = max, .min = max, .max = max, .values = &sample };
+    var delta = try calcDelta(allocator, base, target, true, .number);
+    defer delta.deinit();
+    try std.testing.expectEqualStrings("+200.0%", delta.text);
+
+    const negative_zero = try fmtValue(allocator, -0.0, .s);
+    defer allocator.free(negative_zero);
+    try std.testing.expectEqualStrings("0.000 s", negative_zero);
+    const nan_text = try fmtValue(allocator, std.math.nan(f64), .number);
+    defer allocator.free(nan_text);
+    try std.testing.expectEqualStrings("N/A", nan_text);
+    const inf_text = try fmtValue(allocator, std.math.inf(f64), .pct);
+    defer allocator.free(inf_text);
+    try std.testing.expectEqualStrings("N/A", inf_text);
+
+    const invalid_base = Stat{ .n = 4, .med = std.math.nan(f64), .values = &sample };
+    var invalid_delta = try calcDelta(allocator, invalid_base, target, true, .number);
+    defer invalid_delta.deinit();
+    try std.testing.expectEqualStrings("N/A", invalid_delta.text);
+    try std.testing.expectEqual(Mark.none, invalid_delta.mark);
+
+    try std.testing.expect(significantPValue(0.01));
+    try std.testing.expect(!significantPValue(std.math.nan(f64)));
+    try std.testing.expect(!significantPValue(std.math.inf(f64)));
+}
+
+test "perf scopes and zero suppression use complete row evidence" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var cycles = Row.init();
+    cycles.set(.cycles, "10");
+    cycles.set(.perf_scope, "cpu");
+    var ipc = Row.init();
+    ipc.set(.ipc, "1");
+    ipc.set(.perf_scope, "other");
+    const metric_base = [_]Row{cycles};
+    const metric_target = [_]Row{ipc};
+    try std.testing.expect(try differentPerfScopes(allocator, &metric_base, &metric_target));
+
+    var explicit_a = Row.init();
+    explicit_a.set(.perf_scope, "a");
+    var explicit_b = Row.init();
+    explicit_b.set(.perf_scope, "b");
+    const explicit_base = [_]Row{explicit_a};
+    const explicit_target = [_]Row{explicit_b};
+    try std.testing.expect(try differentPerfScopes(allocator, &explicit_base, &explicit_target));
+
+    var raw_counter = Row.init();
+    raw_counter.set(.llc_loads, "1");
+    var scoped_raw_counter = Row.init();
+    scoped_raw_counter.set(.llc_loads, "1");
+    scoped_raw_counter.set(.perf_scope, "raw");
+    const raw_base = [_]Row{raw_counter};
+    const raw_target = [_]Row{scoped_raw_counter};
+    try std.testing.expect(try differentPerfScopes(allocator, &raw_base, &raw_target));
+
+    var zero = Row.init();
+    zero.set(.wall_s, "0");
+    var missing = Row.init();
+    missing.set(.wall_s, "not-a-number");
+    const partial = [_]Row{ zero, missing };
+    try std.testing.expect(!allZeroWithFullCoverage(&partial, .wall_s));
+    const full = [_]Row{ zero, zero };
+    try std.testing.expect(allZeroWithFullCoverage(&full, .wall_s));
+    var nonzero = Row.init();
+    nonzero.set(.wall_s, "1");
+    const with_nonzero = [_]Row{ zero, nonzero };
+    try std.testing.expect(!allZeroWithFullCoverage(&with_nonzero, .wall_s));
+}
+
+test "filtering distinguishes missing invalid successful and failed exits" {
+    const allocator = std.testing.allocator;
+    var missing = Row.init();
+    missing.set(.tag, "missing");
+    var invalid = Row.init();
+    invalid.set(.tag, "invalid");
+    invalid.set(.exit_code, "not-a-number");
+    var success = Row.init();
+    success.set(.tag, "success");
+    success.set(.exit_code, "0");
+    var failed = Row.init();
+    failed.set(.tag, "failed");
+    failed.set(.exit_code, "2");
+    const rows = [_]Row{ missing, invalid, success, failed };
+
+    const filtered = try filterRows(allocator, &rows, .{});
+    defer allocator.free(filtered);
+    try std.testing.expectEqual(@as(usize, 3), filtered.len);
+    try std.testing.expect(includeRow(&missing, .{}));
+    try std.testing.expect(includeRow(&invalid, .{}));
+    try std.testing.expect(!includeRow(&failed, .{}));
+
+    const with_failed = try filterRows(allocator, &rows, .{ .include_failed = true });
+    defer allocator.free(with_failed);
+    try std.testing.expectEqual(@as(usize, 4), with_failed.len);
+}
+
+test "diagnostic fallbacks and note headers are independent" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var lock_row = Row.init();
+    lock_row.set(.tag, "lock");
+    lock_row.set(.sys_pct, "25");
+    lock_row.set(.perf_running_pct, "50");
+    const lock_rows = [_]Row{lock_row};
+    var lock_storage: [4096]u8 = undefined;
+    var lock_writer = std.Io.Writer.fixed(&lock_storage);
+    _ = try writeDiagnostics(&lock_writer, allocator, "lock", &lock_rows, null);
+    const lock_output = lock_writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, lock_output, "Suspected: Lock Contention") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lock_output, "confidence: low") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lock_output, "\n[Automatic diagnosis hints]\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lock_output, "\n[Automatic diagnosis hints - suspected bottlenecks with evidence]\n") != null);
+
+    var fallback_row = Row.init();
+    fallback_row.set(.tag, "fallback");
+    fallback_row.set(.invol_cs, "1500");
+    fallback_row.set(.dtlb_miss_pct, "2");
+    const fallback_rows = [_]Row{fallback_row};
+    var fallback_storage: [4096]u8 = undefined;
+    var fallback_writer = std.Io.Writer.fixed(&fallback_storage);
+    _ = try writeDiagnostics(&fallback_writer, allocator, "fallback", &fallback_rows, null);
+    const fallback_output = fallback_writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, fallback_output, "Suspected: Scheduling Contention") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fallback_output, "high involuntary context switches indicate preemption") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fallback_output, "Suspected: Memory Bound") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fallback_output, "dtlb_miss_pct=2.00%") != null);
 }
 
 test "report module compiles" {

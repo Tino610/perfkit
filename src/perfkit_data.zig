@@ -91,7 +91,9 @@ fn longValue(arg: []const u8, name: []const u8) ?[]const u8 {
 }
 
 fn isOption(arg: []const u8, short: []const u8, long: []const u8) bool {
-    return std.mem.eql(u8, arg, short) or std.mem.eql(u8, arg, long) or longValue(arg, long) != null;
+    return (short.len != 0 and std.mem.eql(u8, arg, short)) or
+        (long.len != 0 and std.mem.eql(u8, arg, long)) or
+        (long.len != 0 and longValue(arg, long) != null);
 }
 
 fn parseCollectInto(opts: *CollectOptions, arg: []const u8, args: []const []const u8, index: *usize, compare: bool) CliError!bool {
@@ -472,6 +474,14 @@ fn emptyRowValues() [field_count][]const u8 {
     return result;
 }
 
+/// The three possible exit states. `missing` also represents an invalid or
+/// unknown exit code, so callers must not interpret it as a successful run.
+pub const ExitStatus = enum {
+    missing,
+    success,
+    failure,
+};
+
 /// A row stores borrowed strings.  Rows returned by csv.parse/read own their
 /// strings through CsvData's arena; rows built by a collector may instead refer
 /// to collector-owned buffers.
@@ -531,15 +541,55 @@ pub const Row = struct {
         return std.mem.eql(u8, self.get(.strace_mode), "1");
     }
 
+    /// Return the numeric exit status, or `.missing` when the field is empty
+    /// or is not a valid integer. In particular, invalid text is never a
+    /// successful (zero) exit status.
+    pub fn exitStatus(self: *const Row) ExitStatus {
+        const code = self.integer(.exit_code) orelse return .missing;
+        return if (code == 0) .success else .failure;
+    }
+
     pub fn isSuccessful(self: *const Row) bool {
-        return std.mem.eql(u8, self.get(.exit_code), "0");
+        return self.exitStatus() == .success;
     }
 };
 
 pub fn parseNumber(text: []const u8) ?f64 {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (trimmed.len == 0) return null;
-    return std.fmt.parseFloat(f64, trimmed) catch null;
+    const value = std.fmt.parseFloat(f64, trimmed) catch return null;
+    if (!std.math.isFinite(value)) return null;
+    return value;
+}
+
+fn isNumericField(field: Field) bool {
+    return switch (field) {
+        // These columns contain text, not a single numeric value. exit_code
+        // retains its tri-state missing/invalid semantics.
+        .timestamp,
+        .tag,
+        .strace_time_kind,
+        .perf_scope,
+        .load_before,
+        .load_after,
+        .host,
+        .cpu_model,
+        .cpus_allowed,
+        .cwd,
+        .command,
+        .work_unit,
+        .exit_code,
+        => false,
+        else => true,
+    };
+}
+
+fn validateNumericField(field: Field, text: []const u8) !void {
+    if (!isNumericField(field)) return;
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return;
+    const value = std.fmt.parseFloat(f64, trimmed) catch return error.InvalidNumber;
+    if (!std.math.isFinite(value)) return error.InvalidNumber;
 }
 
 /// Summary type shared by collection and analysis.  `values` is retained for
@@ -584,10 +634,36 @@ test "schema has 82 ordered fields and row accessors" {
     try std.testing.expect(row.isStrace());
 }
 
+test "empty short options and numeric row statuses" {
+    try std.testing.expect(!isOption("", "", "--warmup"));
+    try std.testing.expect(isOption("--warmup", "", "--warmup"));
+    try std.testing.expectEqual(@as(?f64, null), parseNumber("NaN"));
+    try std.testing.expectEqual(@as(?f64, null), parseNumber("inf"));
+    try std.testing.expectEqual(@as(?f64, null), parseNumber("-Infinity"));
+    try std.testing.expectEqual(@as(?f64, null), parseNumber("not-a-number"));
+    try std.testing.expectEqual(@as(?f64, 1.25), parseNumber(" 1.25\n"));
+
+    var row = Row.init();
+    try std.testing.expectEqual(ExitStatus.missing, row.exitStatus());
+    try std.testing.expect(!row.isSuccessful());
+    row.set(.exit_code, " \t0\r\n");
+    try std.testing.expectEqual(ExitStatus.success, row.exitStatus());
+    try std.testing.expect(row.isSuccessful());
+    row.set(.exit_code, " -7 ");
+    try std.testing.expectEqual(ExitStatus.failure, row.exitStatus());
+    try std.testing.expect(!row.isSuccessful());
+    row.set(.exit_code, "zero");
+    try std.testing.expectEqual(ExitStatus.missing, row.exitStatus());
+    try std.testing.expect(!row.isSuccessful());
+    row.set(.exit_code, "0.0");
+    try std.testing.expectEqual(ExitStatus.missing, row.exitStatus());
+}
+
 pub const CsvError = error{
     MissingHeader,
     HeaderMismatch,
     FieldCountMismatch,
+    InvalidNumber,
     InvalidCsv,
     UnterminatedQuote,
     WriteFailed,
@@ -736,6 +812,8 @@ pub fn parse(backing_allocator: std.mem.Allocator, input: []const u8) !CsvData {
 
     var pos: usize = 0;
     var have_header = false;
+    var header_len: usize = 0;
+    var full_schema = false;
     var column_map: []?Field = &.{};
     var rows: std.ArrayList(Row) = .empty;
     while (try nextRecord(allocator, input, &pos)) |record| {
@@ -748,13 +826,23 @@ pub fn parse(backing_allocator: std.mem.Allocator, input: []const u8) !CsvData {
                 if (column_map[i] != null) known = true;
             }
             if (!known) return error.HeaderMismatch;
+            header_len = record.len;
+            full_schema = headerMatches(record);
             have_header = true;
             continue;
+        }
+        if (full_schema) {
+            if (record.len != field_count) return error.FieldCountMismatch;
+        } else if (record.len > header_len) {
+            return error.FieldCountMismatch;
         }
         var row = Row.init();
         for (column_map, 0..) |maybe_field, i| {
             if (i >= record.len) break;
-            if (maybe_field) |field| row.set(field, record[i]);
+            if (maybe_field) |field| {
+                try validateNumericField(field, record[i]);
+                row.set(field, record[i]);
+            }
         }
         try rows.append(allocator, row);
     }
@@ -772,15 +860,19 @@ fn closeFd(fd: std.posix.fd_t) void {
     _ = std.posix.system.close(fd);
 }
 
-fn readCsvFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    const fd = try std.posix.openat(
-        std.posix.AT.FDCWD,
-        path,
-        .{ .ACCMODE = .RDONLY },
-        0,
-    );
-    defer closeFd(fd);
+fn seekFd(fd: std.posix.fd_t, offset: std.posix.off_t, whence: c_int) !std.posix.off_t {
+    while (true) {
+        const rc = std.posix.system.lseek(fd, offset, whence);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => return @intCast(rc),
+            .INTR => continue,
+            else => |err| return std.posix.unexpectedErrno(err),
+        }
+    }
+}
 
+fn readFdAlloc(allocator: std.mem.Allocator, fd: std.posix.fd_t) ![]u8 {
+    _ = try seekFd(fd, 0, std.posix.SEEK.SET);
     var result: std.ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
     var buffer: [8192]u8 = undefined;
@@ -792,7 +884,7 @@ fn readCsvFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     return result.toOwnedSlice(allocator);
 }
 
-fn fileLength(path: []const u8) !u64 {
+fn readCsvFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const fd = try std.posix.openat(
         std.posix.AT.FDCWD,
         path,
@@ -800,22 +892,25 @@ fn fileLength(path: []const u8) !u64 {
         0,
     );
     defer closeFd(fd);
-    const rc = std.posix.system.lseek(fd, 0, std.posix.SEEK.END);
-    switch (std.posix.errno(rc)) {
-        .SUCCESS => return @intCast(rc),
-        .INTR => return fileLength(path),
-        else => |err| return std.posix.unexpectedErrno(err),
+    return readFdAlloc(allocator, fd);
+}
+
+fn fileLengthFd(fd: std.posix.fd_t) !u64 {
+    return @intCast(try seekFd(fd, 0, std.posix.SEEK.END));
+}
+
+fn lockFd(fd: std.posix.fd_t) !void {
+    while (true) {
+        switch (std.posix.errno(std.posix.system.flock(fd, std.posix.LOCK.EX))) {
+            .SUCCESS => return,
+            .INTR => continue,
+            else => |err| return std.posix.unexpectedErrno(err),
+        }
     }
 }
 
-fn checkWritable(path: []const u8) !void {
-    const fd = try std.posix.openat(
-        std.posix.AT.FDCWD,
-        path,
-        .{ .ACCMODE = .WRONLY },
-        0,
-    );
-    closeFd(fd);
+fn unlockFd(fd: std.posix.fd_t) void {
+    _ = std.posix.system.flock(fd, std.posix.LOCK.UN);
 }
 
 fn checkParentWritable(allocator: std.mem.Allocator, path: []const u8) !void {
@@ -829,28 +924,40 @@ fn checkParentWritable(allocator: std.mem.Allocator, path: []const u8) !void {
     }
 }
 
+fn checkHeaderInput(input: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    var pos: usize = 0;
+    const record = (try nextRecord(arena.allocator(), input, &pos)) orelse return error.MissingHeader;
+    try checkHeader(record);
+}
+
+fn checkCsvTargetFd(fd: std.posix.fd_t) !void {
+    const input = try readFdAlloc(std.heap.page_allocator, fd);
+    defer std.heap.page_allocator.free(input);
+    if (input.len == 0) return;
+    try checkHeaderInput(input);
+}
+
 /// Check an existing nonempty CSV header.  A missing or empty path is accepted
 /// so appendCsv can create it; an existing header must match exactly.
 pub fn checkCsvTarget(path: []const u8) !void {
-    const input = readCsvFile(std.heap.page_allocator, path) catch |err| switch (err) {
+    const fd = std.posix.openat(
+        std.posix.AT.FDCWD,
+        path,
+        .{ .ACCMODE = .RDWR },
+        0,
+    ) catch |err| switch (err) {
         error.FileNotFound => {
             try checkParentWritable(std.heap.page_allocator, path);
             return;
         },
         else => return err,
     };
-    defer std.heap.page_allocator.free(input);
-    if (input.len == 0) {
-        try checkWritable(path);
-        return;
-    }
-
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    var pos: usize = 0;
-    const record = (try nextRecord(arena.allocator(), input, &pos)) orelse return error.MissingHeader;
-    try checkHeader(record);
-    try checkWritable(path);
+    defer closeFd(fd);
+    try lockFd(fd);
+    defer unlockFd(fd);
+    try checkCsvTargetFd(fd);
 }
 
 pub const check_csv_target = checkCsvTarget;
@@ -871,7 +978,7 @@ const FdWriter = struct {
                     offset += n;
                 },
                 .INTR => continue,
-                else => |err| return std.posix.unexpectedErrno(err),
+                else => return error.WriteFailed,
             }
         }
     }
@@ -914,22 +1021,29 @@ pub fn writeHeader(writer: anytype) !void {
 }
 
 /// Append a row, writing the header first when the destination is new/empty.
-/// Existing files are rejected if their header differs from CSV_FIELDS.
+/// Existing files are rejected if their header differs from CSV_FIELDS. The
+/// descriptor is shared by the header check, length query, and writes, and an
+/// exclusive Linux flock makes the whole sequence atomic across processes.
 pub fn appendCsv(path: []const u8, row: *const Row) !void {
-    try checkCsvTarget(path);
-    const length = fileLength(path) catch |err| switch (err) {
-        error.FileNotFound => 0,
-        else => return err,
-    };
     const fd = try std.posix.openat(
         std.posix.AT.FDCWD,
         path,
-        .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true },
+        .{ .ACCMODE = .RDWR, .CREAT = true, .APPEND = true },
         0o666,
     );
     defer closeFd(fd);
+    try lockFd(fd);
+    defer unlockFd(fd);
+
+    const input = try readFdAlloc(std.heap.page_allocator, fd);
+    defer std.heap.page_allocator.free(input);
+    const length = try fileLengthFd(fd);
     var writer = FdWriter{ .fd = fd };
-    if (length == 0) try writeHeader(&writer);
+    if (length == 0) {
+        try writeHeader(&writer);
+    } else {
+        try checkHeaderInput(input);
+    }
     try writeRow(&writer, row);
 }
 
@@ -981,6 +1095,46 @@ test "path append checks header and reads rows" {
     try std.testing.expectEqualStrings("path", data.rows[0].get(.tag));
 }
 
+const TestAppendCase = struct {
+    path: []const u8,
+    row: *const Row,
+    err: ?anyerror = null,
+};
+
+fn testAppendWorker(case: *TestAppendCase) void {
+    appendCsv(case.path, case.row) catch |err| {
+        case.err = err;
+    };
+}
+
+test "concurrent CSV appends preserve one header and complete rows" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, "/proc/self/fd/{d}/shared.csv", .{tmp.dir.handle});
+    var row = Row.init();
+    row.set(.tag, "concurrent");
+    row.set(.exit_code, "0");
+
+    var cases: [8]TestAppendCase = undefined;
+    var threads: [8]std.Thread = undefined;
+    for (&cases, 0..) |*case, i| {
+        case.* = .{ .path = path, .row = &row };
+        threads[i] = try std.Thread.spawn(.{}, testAppendWorker, .{case});
+    }
+    for (&threads) |*thread| thread.join();
+    for (&cases) |*case| {
+        if (case.err) |err| return err;
+    }
+
+    const input = try readFileAlloc(std.testing.allocator, path);
+    defer std.testing.allocator.free(input);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, input, "timestamp,tag,run_idx"));
+    var data = try readCsv(std.testing.allocator, path);
+    defer data.deinit();
+    try std.testing.expectEqual(@as(usize, 8), data.rows.len);
+}
+
 test "bad header and malformed records are rejected" {
     const allocator = std.testing.allocator;
     try std.testing.expectError(error.HeaderMismatch, parse(allocator, "a,b\r\n"));
@@ -992,9 +1146,83 @@ test "bad header and malformed records are rejected" {
     try std.testing.expectError(error.UnterminatedQuote, parse(allocator, writer.buffered()));
 }
 
+test "CSV row widths enforce current and legacy schemas" {
+    const allocator = std.testing.allocator;
+    {
+        var storage: [8192]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&storage);
+        try writeHeader(&writer);
+        var empty = Row.init();
+        try writeRow(&writer, &empty);
+        var data = try parse(allocator, writer.buffered());
+        defer data.deinit();
+        try std.testing.expectEqual(@as(usize, 1), data.rows.len);
+    }
+    {
+        var storage: [8192]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&storage);
+        try writeHeader(&writer);
+        try writeRecord(&writer, &.{"timestamp"});
+        try std.testing.expectError(error.FieldCountMismatch, parse(allocator, writer.buffered()));
+    }
+    {
+        var storage: [8192]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&storage);
+        try writeHeader(&writer);
+        var extra: [field_count + 1][]const u8 = undefined;
+        for (&extra) |*value| value.* = "";
+        try writeRecord(&writer, &extra);
+        try std.testing.expectError(error.FieldCountMismatch, parse(allocator, writer.buffered()));
+    }
+    {
+        var data = try parse(allocator, "timestamp,tag\r\nonly-timestamp\r\n");
+        defer data.deinit();
+        try std.testing.expectEqual(@as(usize, 1), data.rows.len);
+        try std.testing.expectEqualStrings("", data.rows[0].get(.tag));
+    }
+    try std.testing.expectError(
+        error.FieldCountMismatch,
+        parse(allocator, "timestamp,tag\r\na,b,extra\r\n"),
+    );
+}
+
+test "CSV rejects invalid numeric fields" {
+    const allocator = std.testing.allocator;
+    {
+        var storage: [8192]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&storage);
+        try writeHeader(&writer);
+        var row = Row.init();
+        row.set(.wall_s, "not-a-number");
+        try writeRow(&writer, &row);
+        try std.testing.expectError(error.InvalidNumber, parse(allocator, writer.buffered()));
+    }
+    {
+        var storage: [8192]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&storage);
+        try writeHeader(&writer);
+        var row = Row.init();
+        row.set(.syscr, "nan");
+        try writeRow(&writer, &row);
+        try std.testing.expectError(error.InvalidNumber, parse(allocator, writer.buffered()));
+    }
+    {
+        // exit_code retains its explicit unknown-status behavior.
+        var storage: [8192]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&storage);
+        try writeHeader(&writer);
+        var row = Row.init();
+        row.set(.exit_code, "zero");
+        try writeRow(&writer, &row);
+        var data = try parse(allocator, writer.buffered());
+        defer data.deinit();
+        try std.testing.expectEqual(ExitStatus.missing, data.rows[0].exitStatus());
+    }
+}
+
 pub const Meta = struct {
     wall_ns: u64 = 0,
-    exit_code: i32 = 1,
+    exit_code: ?i32 = null,
     user_us: i64 = 0,
     system_us: i64 = 0,
     max_rss_kb: i64 = 0,
@@ -1012,8 +1240,15 @@ pub const Meta = struct {
     peak_rss_file_kb: u64 = 0,
     peak_rss_anon_kb: u64 = 0,
     peak_vma_count: u64 = 0,
+    initial_rss_kb: u64 = 0,
+    initial_set: bool = false,
+    initial_pss_kb: u64 = 0,
+    initial_pss_set: bool = false,
+    peak_pss_kb: u64 = 0,
+    peak_private_dirty_kb: u64 = 0,
     blkio_delay_s: f64 = 0,
     sampled: bool = false,
+    io_valid: bool = false,
     io: perfkit_io_metrics.Counters = .{},
     sched_running_ns: u64 = 0,
     sched_wait_ns: u64 = 0,
@@ -1064,10 +1299,24 @@ pub fn parseMeta(allocator: std.mem.Allocator, input: []const u8) !Meta {
             result.peak_rss_anon_kb = try std.fmt.parseInt(u64, value, 10);
         } else if (std.mem.eql(u8, key, "peak_vma_count")) {
             result.peak_vma_count = try std.fmt.parseInt(u64, value, 10);
+        } else if (std.mem.eql(u8, key, "initial_rss_kb")) {
+            result.initial_rss_kb = try std.fmt.parseInt(u64, value, 10);
+        } else if (std.mem.eql(u8, key, "initial_set")) {
+            result.initial_set = !std.mem.eql(u8, value, "0");
+        } else if (std.mem.eql(u8, key, "initial_pss_kb")) {
+            result.initial_pss_kb = try std.fmt.parseInt(u64, value, 10);
+        } else if (std.mem.eql(u8, key, "initial_pss_set")) {
+            result.initial_pss_set = !std.mem.eql(u8, value, "0");
+        } else if (std.mem.eql(u8, key, "peak_pss_kb")) {
+            result.peak_pss_kb = try std.fmt.parseInt(u64, value, 10);
+        } else if (std.mem.eql(u8, key, "peak_private_dirty_kb")) {
+            result.peak_private_dirty_kb = try std.fmt.parseInt(u64, value, 10);
         } else if (std.mem.eql(u8, key, "blkio_delay_s")) {
             result.blkio_delay_s = try std.fmt.parseFloat(f64, value);
         } else if (std.mem.eql(u8, key, "sampled")) {
             result.sampled = !std.mem.eql(u8, value, "0");
+        } else if (std.mem.eql(u8, key, "io_valid")) {
+            result.io_valid = !std.mem.eql(u8, value, "0");
         } else if (std.mem.eql(u8, key, "rchar")) {
             result.io.rchar = try std.fmt.parseInt(u64, value, 10);
         } else if (std.mem.eql(u8, key, "wchar")) {
@@ -1098,30 +1347,86 @@ pub fn parseMeta(allocator: std.mem.Allocator, input: []const u8) !Meta {
 pub fn readMeta(allocator: std.mem.Allocator, path: []const u8) !Meta {
     const input = try io.readFileAlloc(allocator, path);
     defer allocator.free(input);
-    return std.json.parseFromSliceLeaky(Meta, allocator, input, .{ .allocate = .alloc_always }) catch {
-        return parseMeta(allocator, input);
-    };
+    const trimmed = std.mem.trim(u8, input, " \t\r\n");
+    var result: Meta = undefined;
+    // JSON and the older key=value format are different on-disk formats. Do
+    // not turn a malformed JSON document (or an allocation failure while
+    // parsing one) into a plausible-looking default metadata value.
+    if (trimmed.len != 0 and trimmed[0] == '{') {
+        result = try std.json.parseFromSliceLeaky(Meta, allocator, input, .{ .allocate = .alloc_always });
+    } else if (trimmed.len != 0 and std.mem.indexOfScalar(u8, trimmed, '=') == null) {
+        // A non-empty document without key=value syntax is JSON input, even if
+        // it is malformed; trying to parse it as legacy would silently return
+        // defaults. Keep empty input compatible with the legacy reader.
+        result = try std.json.parseFromSliceLeaky(Meta, allocator, input, .{ .allocate = .alloc_always });
+    } else {
+        result = try parseMeta(allocator, input);
+    }
+    if (result.exit_code == null) return error.MissingField;
+    return result;
 }
 
 test "metadata round trip parser" {
-    const value = try parseMeta(std.testing.allocator, "wall_ns=42\nexit_code=124\nuser_us=10\nsystem_us=20\ntimed_out=1\nbackground_timeout=0\n");
+    const value = try parseMeta(std.testing.allocator, "wall_ns=42\nexit_code=124\nuser_us=10\nsystem_us=20\ntimed_out=1\nbackground_timeout=0\nio_valid=1\ninitial_rss_kb=100\ninitial_set=1\ninitial_pss_kb=80\ninitial_pss_set=1\npeak_pss_kb=120\npeak_private_dirty_kb=60\n");
     try std.testing.expectEqual(@as(u64, 42), value.wall_ns);
-    try std.testing.expectEqual(@as(i32, 124), value.exit_code);
+    try std.testing.expectEqual(@as(?i32, 124), value.exit_code);
     try std.testing.expect(value.timed_out);
     try std.testing.expect(!value.background_timeout);
+    try std.testing.expect(value.io_valid);
+    try std.testing.expectEqual(@as(u64, 100), value.initial_rss_kb);
+    try std.testing.expect(value.initial_set);
+    try std.testing.expectEqual(@as(u64, 80), value.initial_pss_kb);
+    try std.testing.expect(value.initial_pss_set);
+    try std.testing.expectEqual(@as(u64, 120), value.peak_pss_kb);
+    try std.testing.expectEqual(@as(u64, 60), value.peak_private_dirty_kb);
 }
 
-extern fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
-extern fn read(fd: c_int, buf: [*]u8, count: usize) isize;
-extern fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
-extern fn close(fd: c_int) c_int;
+test "metadata JSON round trip and malformed JSON errors" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, "/proc/self/fd/{d}/meta.json", .{tmp.dir.handle});
+    try writeMeta(path, .{
+        .exit_code = 0,
+        .initial_rss_kb = 101,
+        .initial_set = true,
+        .initial_pss_kb = 81,
+        .initial_pss_set = true,
+        .peak_pss_kb = 121,
+        .peak_private_dirty_kb = 61,
+        .io_valid = true,
+    });
+    const value = try readMeta(std.heap.page_allocator, path);
+    try std.testing.expectEqual(@as(u64, 101), value.initial_rss_kb);
+    try std.testing.expect(value.initial_set);
+    try std.testing.expectEqual(@as(u64, 81), value.initial_pss_kb);
+    try std.testing.expect(value.initial_pss_set);
+    try std.testing.expectEqual(@as(u64, 121), value.peak_pss_kb);
+    try std.testing.expectEqual(@as(u64, 61), value.peak_private_dirty_kb);
+    try std.testing.expect(value.io_valid);
 
-pub fn writeAll(fd: c_int, bytes: []const u8) void {
+    const malformed_path = try std.fmt.bufPrint(&path_buffer, "/proc/self/fd/{d}/bad.json", .{tmp.dir.handle});
+    try writeFileAlloc(malformed_path, "{not json");
+    try std.testing.expectError(error.SyntaxError, readMeta(std.heap.page_allocator, malformed_path));
+
+    const missing_exit_path = try std.fmt.bufPrint(&path_buffer, "/proc/self/fd/{d}/missing-exit.json", .{tmp.dir.handle});
+    try writeFileAlloc(missing_exit_path, "{\"wall_ns\":1}");
+    try std.testing.expectError(error.MissingField, readMeta(std.heap.page_allocator, missing_exit_path));
+}
+
+pub fn writeAll(fd: c_int, bytes: []const u8) !void {
     var offset: usize = 0;
     while (offset < bytes.len) {
-        const n = write(fd, bytes.ptr + offset, bytes.len - offset);
-        if (n <= 0) return;
-        offset += @intCast(n);
+        const rc = std.posix.system.write(fd, bytes.ptr + offset, bytes.len - offset);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                const n: usize = @intCast(rc);
+                if (n == 0) return error.WriteFailed;
+                offset += n;
+            },
+            .INTR => continue,
+            else => return error.WriteFailed,
+        }
     }
 }
 
@@ -1136,41 +1441,61 @@ pub fn eprint(comptime fmt: []const u8, args: anytype) void {
 fn printTo(fd: c_int, comptime fmt: []const u8, args: anytype) void {
     const text = std.fmt.allocPrint(std.heap.c_allocator, fmt, args) catch return;
     defer std.heap.c_allocator.free(text);
-    writeAll(fd, text);
+    writeAll(fd, text) catch return;
 }
 
 pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    const path_z = try allocator.dupeSentinel(u8, path, 0);
-    defer allocator.free(path_z);
-    const fd = open(path_z, 0);
-    if (fd < 0) return error.FileNotFound;
-    defer _ = close(fd);
+    const fd = try std.posix.openat(
+        std.posix.AT.FDCWD,
+        path,
+        .{ .ACCMODE = .RDONLY },
+        0,
+    );
+    defer closeFd(fd);
 
     var result: std.ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
     var buffer: [8192]u8 = undefined;
     while (true) {
-        const n = read(fd, buffer[0..].ptr, buffer.len);
-        if (n < 0) return error.ReadFailed;
+        // std.posix.read retries EINTR and preserves the actual read error.
+        const n = try std.posix.read(fd, &buffer);
         if (n == 0) break;
-        try result.appendSlice(allocator, buffer[0..@intCast(n)]);
+        try result.appendSlice(allocator, buffer[0..n]);
     }
     return try result.toOwnedSlice(allocator);
 }
 
 pub fn writeFileAlloc(path: []const u8, bytes: []const u8) !void {
-    const path_z = try std.heap.c_allocator.dupeSentinel(u8, path, 0);
-    defer std.heap.c_allocator.free(path_z);
-    // O_WRONLY | O_CREAT | O_TRUNC
-    const fd = open(path_z, 1 | 64 | 512, @as(c_uint, 0o666));
-    if (fd < 0) return error.OpenFailed;
-    defer _ = close(fd);
-    writeAll(fd, bytes);
+    const fd = try std.posix.openat(
+        std.posix.AT.FDCWD,
+        path,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
+        0o666,
+    );
+    defer closeFd(fd);
+    try writeAll(fd, bytes);
 }
 
 test "format and write helpers compile" {
     _ = print;
     _ = eprint;
+}
+
+test "file helpers round trip and propagate errors" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, "/proc/self/fd/{d}/io.txt", .{tmp.dir.handle});
+    try writeFileAlloc(path, "hello\n");
+    const data = try readFileAlloc(std.testing.allocator, path);
+    defer std.testing.allocator.free(data);
+    try std.testing.expectEqualStrings("hello\n", data);
+
+    const missing = try std.fmt.bufPrint(&path_buffer, "/proc/self/fd/{d}/missing", .{tmp.dir.handle});
+    try std.testing.expectError(error.FileNotFound, readFileAlloc(std.testing.allocator, missing));
+    if (writeAll(-1, "x")) |_| {
+        return error.ExpectedWriteFailure;
+    } else |_| {}
 }
 
 pub const Counters = struct {

@@ -29,13 +29,31 @@ pub const Target = struct {
     strings: [][:0]u8,
     allocator: std.mem.Allocator,
     go_fd: c_int = -1,
+    finished: bool = false,
 
-    pub fn deinit(self: *Target) void {
-        if (self.go_fd >= 0) {
+    pub fn markFinished(self: *Target) void {
+        self.finished = true;
+    }
+
+    pub fn killAndReap(self: *Target) void {
+        if (self.finished) return;
+        self.finished = true;
+        if (self.pid > 0) {
             _ = kill(self.pid, 9);
-            _ = close(self.go_fd);
             _ = waitpid(self.pid, null, 0);
         }
+        if (self.go_fd >= 0) {
+            _ = close(self.go_fd);
+            self.go_fd = -1;
+        }
+    }
+
+    pub fn deinit(self: *Target) void {
+        if (!self.finished and self.go_fd >= 0) {
+            _ = kill(self.pid, 9);
+            _ = waitpid(self.pid, null, 0);
+        }
+        if (self.go_fd >= 0) _ = close(self.go_fd);
         for (self.strings) |string| self.allocator.free(string);
         self.allocator.free(self.strings);
         self.allocator.free(self.argv);
@@ -76,29 +94,18 @@ fn spawnImpl(allocator: std.mem.Allocator, command: []const []const u8, quiet: b
     if (paused) {
         if (pipe(&ready) != 0) return error.PipeFailed;
         errdefer {
-            _ = close(ready[0]);
-            _ = close(ready[1]);
+            if (ready[0] >= 0) _ = close(ready[0]);
+            if (ready[1] >= 0) _ = close(ready[1]);
         }
         if (pipe(&go) != 0) return error.PipeFailed;
         errdefer {
-            _ = close(go[0]);
-            _ = close(go[1]);
+            if (go[0] >= 0) _ = close(go[0]);
+            if (go[1] >= 0) _ = close(go[1]);
         }
     }
 
     const pid = fork();
-    if (pid < 0) {
-        for (strings) |string| allocator.free(string);
-        allocator.free(strings);
-        allocator.free(argv);
-        if (paused) {
-            _ = close(ready[0]);
-            _ = close(ready[1]);
-            _ = close(go[0]);
-            _ = close(go[1]);
-        }
-        return error.ForkFailed;
-    }
+    if (pid < 0) return error.ForkFailed;
     if (pid == 0) {
         _ = setpgid(0, 0);
         _ = setenv("LC_ALL", "C", 1);
@@ -143,17 +150,19 @@ fn spawnImpl(allocator: std.mem.Allocator, command: []const []const u8, quiet: b
     var go_fd: c_int = -1;
     if (paused) {
         _ = close(ready[1]);
+        ready[1] = -1;
         _ = close(go[0]);
+        go[0] = -1;
         go_fd = go[1];
         var byte: [1]u8 = undefined;
         if (read(ready[0], &byte, 1) != 1) {
             _ = kill(pid, 9);
             _ = waitpid(pid, null, 0);
-            _ = close(ready[0]);
-            _ = close(go_fd);
             return error.PipeFailed;
         }
         _ = close(ready[0]);
+        ready[0] = -1;
+        go[1] = -1; // go_fd owns the write end after a successful handshake.
     }
     if (stderr_z) |path| allocator.free(path);
     return .{ .pid = pid, .argv = argv, .strings = strings, .allocator = allocator, .go_fd = go_fd };
@@ -235,8 +244,8 @@ const c_api = struct {
     /// payload used below; the remaining bytes are padding.
     pub const siginfo_t = extern struct {
         si_signo: c_int,
-        si_code: c_int,
         si_errno: c_int,
+        si_code: c_int,
         _pad0: c_int,
         si_pid: pid_t,
         _uid: uid_t,
@@ -281,8 +290,17 @@ const c_api = struct {
 };
 
 comptime {
-    if (builtin.os.tag != .linux) {
-        @compileError("proc_api.zig requires Linux procfs and Linux wait statuses");
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) {
+        @compileError("perfkit currently supports only x86_64 Linux; other targets are temporarily unsupported");
+    }
+    if (@sizeOf(c_api.siginfo_t) != 128 or
+        @offsetOf(c_api.siginfo_t, "si_signo") != 0 or
+        @offsetOf(c_api.siginfo_t, "si_errno") != 4 or
+        @offsetOf(c_api.siginfo_t, "si_code") != 8 or
+        @offsetOf(c_api.siginfo_t, "si_pid") != 16 or
+        @offsetOf(c_api.siginfo_t, "si_status") != 24)
+    {
+        @compileError("unsupported siginfo_t ABI layout");
     }
 }
 
@@ -780,14 +798,15 @@ fn buildChildTable(allocator: Allocator, processes: []const Identity) Allocator.
 }
 
 const ChildProvider = union(enum) {
-    children_files,
+    children_files: *const ChildTable,
     fallback: *const ChildTable,
 
     fn get(self: ChildProvider, allocator: Allocator, pid: Pid) Allocator.Error![]Pid {
         switch (self) {
-            .children_files => {
-                const children = try directChildren(allocator, pid) orelse return allocator.alloc(Pid, 0);
-                return children;
+            .children_files => |table| {
+                if (try directChildren(allocator, pid)) |children| return children;
+                const children = table.get(pid) orelse return allocator.alloc(Pid, 0);
+                return allocator.dupe(Pid, children.items);
             },
             .fallback => |table| {
                 const children = table.get(pid) orelse return allocator.alloc(Pid, 0);
@@ -845,15 +864,15 @@ fn scanDescendants(
 pub fn findDescendants(allocator: Allocator, root_pid: Pid) ScanError![]Pid {
     if (root_pid <= 0) return allocator.alloc(Pid, 0);
 
-    if (try directChildren(allocator, root_pid)) |initial| {
-        allocator.free(initial);
-        return scanDescendants(allocator, root_pid, .children_files);
-    }
-
     const processes = try scanAllProcesses(allocator);
     defer allocator.free(processes);
     var table = try buildChildTable(allocator, processes);
     defer deinitChildTable(allocator, &table);
+
+    if (try directChildren(allocator, root_pid)) |initial| {
+        allocator.free(initial);
+        return scanDescendants(allocator, root_pid, .{ .children_files = &table });
+    }
     return scanDescendants(allocator, root_pid, .{ .fallback = &table });
 }
 
@@ -1174,6 +1193,23 @@ test "process group scan includes caller and descendant scan owns its result" {
     defer std.testing.allocator.free(descendants);
 }
 
+test "descendant scan falls back when children files cannot be read" {
+    const allocator = std.testing.allocator;
+    // Negative PIDs make directChildren fail deterministically, exercising the
+    // same PPID-table fallback used for procfs read failures.
+    const nodes = [_]Identity{
+        .{ .pid = -2, .state = 'S', .ppid = -1, .pgid = -1, .starttime = 1 },
+        .{ .pid = -3, .state = 'S', .ppid = -2, .pgid = -1, .starttime = 1 },
+    };
+    var table = try buildChildTable(allocator, &nodes);
+    defer deinitChildTable(allocator, &table);
+    const descendants = try scanDescendants(allocator, -1, .{ .children_files = &table });
+    defer allocator.free(descendants);
+    try std.testing.expectEqual(@as(usize, 2), descendants.len);
+    try std.testing.expectEqual(@as(Pid, -2), descendants[0]);
+    try std.testing.expectEqual(@as(Pid, -3), descendants[1]);
+}
+
 test "wait wrappers distinguish non children and decode statuses" {
     try std.testing.expectError(error.NotChild, wait4(c_api.getpid(), WNOHANG));
     try std.testing.expectError(error.NotChild, waitid(c_api.getpid(), WEXITED | WNOHANG));
@@ -1186,6 +1222,85 @@ test "wait wrappers distinguish non children and decode statuses" {
     const stopped = WaitStatus{ .raw = 0x7f | (19 << 8) };
     try std.testing.expect(stopped.stopped());
     try std.testing.expect(stopped.termSignal() == null);
+}
+
+test "ordinary command records wall time and resource usage" {
+    const allocator = std.testing.allocator;
+    var result = try executeIsolated(allocator, &.{"/bin/true"}, .{});
+    defer result.sample.deinit(allocator);
+    defer allocator.free(result.cpus_allowed);
+    try std.testing.expectEqual(@as(i32, 0), result.exit_code);
+    try std.testing.expect(result.wall_ns > 0);
+    try std.testing.expect(result.usage.max_rss_kb > 0);
+}
+
+test "waitid decodes the x86_64 siginfo layout" {
+    const pid = fork();
+    try std.testing.expect(pid >= 0);
+    if (pid == 0) _exit(7);
+    defer {
+        _ = wait4(pid, 0) catch null;
+    }
+
+    var event: ?WaitIdResult = null;
+    const deadline = monotonicNs() + std.time.ns_per_s;
+    while (monotonicNs() < deadline) {
+        event = try waitid(pid, WEXITED | WNOHANG);
+        if (event != null) break;
+        sleepMs(1);
+    }
+    try std.testing.expect(event != null);
+    try std.testing.expectEqual(c_api.CLD_EXITED, event.?.code);
+    try std.testing.expectEqual(@as(c_int, 7), event.?.status);
+    try std.testing.expect(event.?.exited());
+    try std.testing.expectEqual(@as(?u8, 7), event.?.exitCode());
+}
+
+test "child normal exit reports exited and exitCode" {
+    const pid = fork();
+    try std.testing.expect(pid >= 0);
+    if (pid == 0) _exit(7);
+    defer {
+        _ = wait4(pid, 0) catch null;
+    }
+
+    var result: ?Wait4Result = null;
+    const deadline = monotonicNs() + std.time.ns_per_s;
+    while (monotonicNs() < deadline) {
+        result = try wait4(pid, WNOHANG);
+        if (result != null) break;
+        sleepMs(1);
+    }
+    try std.testing.expect(result != null);
+    const status = result.?.status;
+    try std.testing.expect(status.exited());
+    try std.testing.expectEqual(@as(?u8, 7), status.exitCode());
+    try std.testing.expectEqual(@as(?u8, null), status.termSignal());
+}
+
+test "child signal termination reports termSignal" {
+    const pid = fork();
+    try std.testing.expect(pid >= 0);
+    if (pid == 0) {
+        while (true) sleepMs(1000);
+    }
+    defer {
+        _ = wait4(pid, 0) catch null;
+    }
+    try std.testing.expectEqual(@as(c_int, 0), c_api.kill(pid, SIGKILL));
+
+    var event: ?WaitIdResult = null;
+    const deadline = monotonicNs() + std.time.ns_per_s;
+    while (monotonicNs() < deadline) {
+        event = try waitid(pid, WEXITED | WNOHANG);
+        if (event != null) break;
+        sleepMs(1);
+    }
+    try std.testing.expect(event != null);
+    try std.testing.expectEqual(c_api.CLD_KILLED, event.?.code);
+    try std.testing.expectEqual(@as(?u8, SIGKILL), event.?.termSignal());
+    try std.testing.expect(!event.?.exited());
+    try std.testing.expectEqual(@as(?u8, null), event.?.exitCode());
 }
 
 test "usage merge adds counters and preserves peak RSS" {
@@ -1449,6 +1564,7 @@ pub const IsolatedResult = struct {
     signal_number: c_int = 0,
     sample: perfkit_sampler.Sample = .{},
     io: perfkit_io_metrics.Counters = .{},
+    io_valid: bool = false,
     schedstat: ?Schedstat = null,
     thread_count: ?u32 = null,
     thread_cpu_us: ?u64 = null,
@@ -1657,11 +1773,69 @@ pub fn readDiskstats(allocator: std.mem.Allocator) ?DiskStats {
     return null;
 }
 
-fn sampleWithIo(allocator: std.mem.Allocator, target_pid: perfkit_proc.Pid, sample: *perfkit_sampler.Sample, sampler_io: *perfkit_io_metrics.Counters) !void {
-    const before = perfkit_io_metrics.readPid(allocator, perfkit_proc.currentPid()) catch perfkit_io_metrics.Counters{};
+fn collectTargetPids(allocator: std.mem.Allocator, target_pid: Pid, exclude_pid: Pid) ScanError![]Pid {
+    var pids: std.ArrayList(Pid) = .empty;
+    defer pids.deinit(allocator);
+    try pids.append(allocator, target_pid);
+
+    const descendants = try perfkit_proc.findDescendants(allocator, target_pid);
+    defer allocator.free(descendants);
+    for (descendants) |pid| {
+        if (pid != target_pid) try pids.append(allocator, pid);
+    }
+
+    if (perfkit_proc.readIdentity(target_pid)) |identity| {
+        if (identity.pgid == target_pid) {
+            const group = try perfkit_proc.processGroupPids(allocator, identity.pgid);
+            defer allocator.free(group);
+            for (group) |pid| {
+                if (pid == target_pid) continue;
+                var already = false;
+                for (pids.items) |existing| {
+                    if (existing == pid) {
+                        already = true;
+                        break;
+                    }
+                }
+                if (!already) try pids.append(allocator, pid);
+            }
+        }
+    }
+
+    var result: std.ArrayList(Pid) = .empty;
+    errdefer result.deinit(allocator);
+    for (pids.items) |pid| {
+        if (pid != exclude_pid) try result.append(allocator, pid);
+    }
+    return result.toOwnedSlice(allocator);
+}
+
+fn readTargetTreeIo(allocator: std.mem.Allocator, target_pid: Pid, exclude_pid: Pid) ScanError!perfkit_io_metrics.Counters {
+    const pids = try collectTargetPids(allocator, target_pid, exclude_pid);
+    defer allocator.free(pids);
+    var total = perfkit_io_metrics.Counters{};
+    var have_counters = false;
+    for (pids) |pid| {
+        const counters = perfkit_io_metrics.readPid(allocator, pid) catch continue;
+        total = perfkit_io_metrics.Counters.add(total, counters);
+        have_counters = true;
+    }
+    if (!have_counters) return error.ProcfsReadFailed;
+    return total;
+}
+
+fn sampleWithIo(allocator: std.mem.Allocator, target_pid: perfkit_proc.Pid, sample: *perfkit_sampler.Sample, sampler_io: *perfkit_io_metrics.Counters, last_target_io: *perfkit_io_metrics.Counters, io_valid: *bool) !void {
+    const before = readTargetTreeIo(allocator, target_pid, sample.exclude_pid) catch {
+        try perfkit_sampler.sampleTree(allocator, perfkit_proc.currentPid(), target_pid, sample);
+        return;
+    };
+    io_valid.* = true;
+    sampler_io.* = perfkit_io_metrics.Counters.add(sampler_io.*, perfkit_io_metrics.Counters.delta(before, last_target_io.*));
+    last_target_io.* = before;
     try perfkit_sampler.sampleTree(allocator, perfkit_proc.currentPid(), target_pid, sample);
-    const after = perfkit_io_metrics.readPid(allocator, perfkit_proc.currentPid()) catch before;
+    const after = readTargetTreeIo(allocator, target_pid, sample.exclude_pid) catch before;
     sampler_io.* = perfkit_io_metrics.Counters.add(sampler_io.*, perfkit_io_metrics.Counters.delta(after, before));
+    last_target_io.* = after;
 }
 
 const DrainWithSamplingResult = struct {
@@ -1676,12 +1850,17 @@ fn drainWithSampling(
     usage: *perfkit_proc.Usage,
     sample: *perfkit_sampler.Sample,
     sampler_io: *perfkit_io_metrics.Counters,
+    last_target_io: *perfkit_io_metrics.Counters,
+    io_valid: *bool,
     timeout_ms: u64,
     sampling_enabled: bool,
 ) !DrainWithSamplingResult {
     const deadline = monotonicNs() + timeout_ms * std.time.ns_per_ms;
     var saw_children = false;
     while (true) {
+        if (sampling_enabled) {
+            try sampleWithIo(allocator, target_pid, sample, sampler_io, last_target_io, io_valid);
+        }
         _ = try perfkit_proc.reapAvailableChildren(allocator, perfkit_proc.currentPid(), target_pid, usage);
         const processes = try perfkit_proc.backgroundProcesses(allocator, perfkit_proc.currentPid(), target_pid, identity);
         defer allocator.free(processes);
@@ -1691,9 +1870,6 @@ fn drainWithSampling(
         }
         if (remaining == 0) return .{ .completed = true, .saw_children = saw_children };
         saw_children = true;
-        if (sampling_enabled) {
-            try sampleWithIo(allocator, target_pid, sample, sampler_io);
-        }
         if (monotonicNs() >= deadline) return .{ .completed = false, .saw_children = true };
         sleepMs(20);
     }
@@ -1708,9 +1884,9 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
     // Clamp non-zero sample intervals to a minimum of 50ms, matching Python behavior.
     const sample_ms = clampSampleMs(options.sample_ms);
     var target = try perfkit_exec.spawnPaused(allocator, command, options.quiet);
+    errdefer target.killAndReap();
     defer target.deinit();
     const identity = perfkit_proc.readIdentity(target.pid) orelse return error.TargetNotFound;
-    const child_io_before = perfkit_io_metrics.readPid(allocator, target.pid) catch perfkit_io_metrics.Counters{};
     const rss_floor_kb = targetRssFloor(allocator, target.pid);
     var vm_swap_kb: u64 = 0; // Sampled during runtime, tracks peak swap usage.
     const cpus_allowed = try perfkit_env.cpusAllowed(allocator);
@@ -1726,8 +1902,9 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
         perf_process = attachPerf(allocator, target.pid, options.perf_events, log_path) catch null;
         if (perf_process == null) perfkit_output.eprint("[WARN] failed to attach perf; continuing without hardware counters\n", .{});
     }
+    const excluded_pid = if (perf_process) |perf| perf.pid else 0;
+    var last_target_io = readTargetTreeIo(allocator, target.pid, excluded_pid) catch perfkit_io_metrics.Counters{};
     target.release();
-    const io_before = perfkit_io_metrics.readPid(allocator, perfkit_proc.currentPid()) catch perfkit_io_metrics.Counters{};
     const start = monotonicNs();
     const deadline = if (options.timeout_ms) |timeout_ms| blk: {
         const timeout_ns = std.math.mul(u64, timeout_ms, std.time.ns_per_ms) catch std.math.maxInt(u64);
@@ -1736,9 +1913,10 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
 
     var usage = perfkit_proc.Usage{};
     var sample = perfkit_sampler.Sample{};
-    defer sample.deinit(allocator);
-    sample.exclude_pid = if (perf_process) |perf| perf.pid else 0;
+    errdefer sample.deinit(allocator);
+    sample.exclude_pid = excluded_pid;
     var sampler_io = perfkit_io_metrics.Counters{};
+    var io_valid = false;
     var last_sample: u64 = 0;
     var timed_out = false;
     var fallback_wait: ?perfkit_proc.Wait4Result = null;
@@ -1751,18 +1929,13 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
     wait_loop: while (true) {
         const now = monotonicNs();
         if (sample_ms > 0 and now -| last_sample >= @as(u64, sample_ms) * std.time.ns_per_ms) {
-            try sampleWithIo(allocator, target.pid, &sample, &sampler_io);
+            try sampleWithIo(allocator, target.pid, &sample, &sampler_io, &last_target_io, &io_valid);
             // Sample thread data during the wait loop, not just at startup.
             thread_count = readThreadCount(allocator, target.pid);
             thread_cpu_us = readThreadCpuTimes(allocator, target.pid);
-            // Track peak VmSwap during runtime.
+            // Track peak VmSwap during runtime. PSS is sampled with the same
+            // process-tree scope by sampleTree.
             vm_swap_kb = @max(vm_swap_kb, targetVmSwap(allocator, target.pid));
-            // Sample PSS from smaps for accurate memory attribution (avoids shared page double-counting).
-            if (readSmaps(allocator, target.pid)) |smaps| {
-                sample.recordInitialPss(smaps.pss_kb);
-                sample.peak_pss_kb = @max(sample.peak_pss_kb, smaps.pss_kb);
-                sample.peak_private_dirty_kb = @max(sample.peak_private_dirty_kb, smaps.private_dirty_kb);
-            }
             last_sample = now;
         }
         const event = perfkit_proc.waitid(target.pid, perfkit_proc.WEXITED | perfkit_proc.WNOWAIT | perfkit_proc.WNOHANG) catch |err| {
@@ -1774,23 +1947,19 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
             return err;
         };
         if (event != null) {
+            // Take a final tree-wide sample before reaping the target.
+            try sampleWithIo(allocator, target.pid, &sample, &sampler_io, &last_target_io, &io_valid);
             schedstat = readSchedstat(allocator, target.pid);
-            // Final reads at exit, before the process is reaped.
             thread_count = readThreadCount(allocator, target.pid);
             thread_cpu_us = readThreadCpuTimes(allocator, target.pid);
             vm_swap_kb = @max(vm_swap_kb, targetVmSwap(allocator, target.pid));
-            if (readSmaps(allocator, target.pid)) |smaps| {
-                sample.recordInitialPss(smaps.pss_kb);
-                sample.peak_pss_kb = @max(sample.peak_pss_kb, smaps.pss_kb);
-                sample.peak_private_dirty_kb = @max(sample.peak_private_dirty_kb, smaps.private_dirty_kb);
-            }
             target_exit_ns = monotonicNs();
             break;
         }
         if (monotonicNs() >= deadline) {
             timed_out = true;
             _ = perfkit_proc.signalIfStartTime(target.pid, identity.starttime, perfkit_proc.SIGTERM);
-            _ = try perfkit_proc.cleanupDescendants(
+            const cleanup_result = try perfkit_proc.cleanupDescendants(
                 allocator,
                 perfkit_proc.currentPid(),
                 target.pid,
@@ -1798,6 +1967,7 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
                 &usage,
                 options.cleanup_timeout_ms,
             );
+            if (!cleanup_result.completed) io.eprint("[WARN] descendant cleanup incomplete during timeout\n", .{});
             _ = perfkit_proc.signalIfStartTime(target.pid, identity.starttime, perfkit_proc.SIGKILL);
             target_exit_ns = monotonicNs();
             break;
@@ -1814,6 +1984,8 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
             &usage,
             &sample,
             &sampler_io,
+            &last_target_io,
+            &io_valid,
             options.background_timeout_ms,
             sample_ms > 0,
         );
@@ -1821,7 +1993,7 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
         saw_background = drain_result.saw_children;
         if (!drain_result.completed) {
             background_timeout = true;
-            _ = try perfkit_proc.cleanupDescendants(
+            const cleanup_result = try perfkit_proc.cleanupDescendants(
                 allocator,
                 perfkit_proc.currentPid(),
                 target.pid,
@@ -1829,6 +2001,7 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
                 &usage,
                 options.cleanup_timeout_ms,
             );
+            if (!cleanup_result.completed) io.eprint("[WARN] descendant cleanup incomplete during background drain\n", .{});
             drain_end_ns = monotonicNs();
         }
     } else {
@@ -1841,13 +2014,8 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
     } else {
         final_wait = (try perfkit_proc.wait4(target.pid, 0)) orelse return error.WaitFailed;
     }
-    const io_after = perfkit_io_metrics.readPid(allocator, perfkit_proc.currentPid()) catch io_before;
-    const io_after_calibration = perfkit_io_metrics.readPid(allocator, perfkit_proc.currentPid()) catch io_after;
-    const profiler_read = perfkit_io_metrics.Counters.delta(io_after_calibration, io_after);
-    const observed_io = perfkit_io_metrics.Counters.delta(io_after, io_before);
-    const target_io = perfkit_io_metrics.Counters.sub(observed_io, child_io_before);
-    const without_sampler = perfkit_io_metrics.Counters.sub(target_io, sampler_io);
-    const calibrated_io = perfkit_io_metrics.Counters.sub(without_sampler, profiler_read);
+    target.markFinished();
+    const calibrated_io = sampler_io;
     usage.merge(final_wait.usage);
     const target_code = waitStatusCode(final_wait.status);
     const wall_end_ns = if (saw_background) drain_end_ns else target_exit_ns;
@@ -1862,6 +2030,7 @@ pub fn executeIsolated(allocator: std.mem.Allocator, command: []const []const u8
         .background_timeout = background_timeout,
         .sample = sample,
         .io = calibrated_io,
+        .io_valid = io_valid,
         .schedstat = schedstat,
         .thread_count = thread_count,
         .thread_cpu_us = thread_cpu_us,
@@ -1915,15 +2084,17 @@ fn selfExePath(allocator: std.mem.Allocator) ![]const u8 {
 }
 
 fn signalTree(allocator: std.mem.Allocator, root_pid: perfkit_proc.Pid, sig: c_int) !void {
-    if (perfkit_proc.readIdentity(root_pid)) |identity| {
-        _ = perfkit_proc.signalIfStartTime(root_pid, identity.starttime, sig);
-    }
+    // Snapshot the tree before signaling the root; otherwise a quick root exit
+    // can reparent its children before they are discovered.
     const descendants = try perfkit_proc.findDescendants(allocator, root_pid);
     defer allocator.free(descendants);
     for (descendants) |pid| {
         if (perfkit_proc.readIdentity(pid)) |identity| {
             _ = perfkit_proc.signalIfStartTime(pid, identity.starttime, sig);
         }
+    }
+    if (perfkit_proc.readIdentity(root_pid)) |identity| {
+        _ = perfkit_proc.signalIfStartTime(root_pid, identity.starttime, sig);
     }
 }
 
@@ -1951,12 +2122,9 @@ fn executeViaExecutor(allocator: std.mem.Allocator, command: []const []const u8,
     try argv.appendSlice(allocator, command);
 
     var executor = try perfkit_exec.spawn(allocator, argv.items, options.quiet);
-    const identity = perfkit_proc.readIdentity(executor.pid) orelse return error.ExecutorNotFound;
-    errdefer {
-        _ = perfkit_proc.signalIfStartTime(executor.pid, identity.starttime, perfkit_proc.SIGKILL);
-        _ = perfkit_proc.wait4(executor.pid, 0) catch null;
-    }
+    errdefer executor.killAndReap();
     defer executor.deinit();
+    if (perfkit_proc.readIdentity(executor.pid) == null) return error.ExecutorNotFound;
     const start = monotonicNs();
     const deadline = if (options.timeout_ms) |timeout_ms| blk: {
         const timeout_ns = std.math.mul(u64, timeout_ms, std.time.ns_per_ms) catch std.math.maxInt(u64);
@@ -2015,6 +2183,7 @@ fn executeViaExecutor(allocator: std.mem.Allocator, command: []const []const u8,
     } else {
         _ = (try perfkit_proc.wait4(executor.pid, 0)) orelse return error.WaitFailed;
     }
+    executor.markFinished();
 
     var metadata = perfkit_meta.Meta{};
     var have_meta = false;
@@ -2025,7 +2194,7 @@ fn executeViaExecutor(allocator: std.mem.Allocator, command: []const []const u8,
     if (!have_meta and !timed_out and !interrupted) return error.MetaMissing;
 
     return .{
-        .exit_code = if (interrupted) 128 + signal_number else if (timed_out) 124 else metadata.exit_code,
+        .exit_code = if (interrupted) 128 + signal_number else if (timed_out) 124 else (metadata.exit_code orelse 1),
         .wall_ns = if (timed_out or interrupted) monotonicNs() - start else metadata.wall_ns,
         .usage = .{
             .user_us = metadata.user_us,
@@ -2049,10 +2218,17 @@ fn executeViaExecutor(allocator: std.mem.Allocator, command: []const []const u8,
             .peak_rss_file_kb = metadata.peak_rss_file_kb,
             .peak_rss_anon_kb = metadata.peak_rss_anon_kb,
             .peak_vma_count = metadata.peak_vma_count,
+            .peak_pss_kb = metadata.peak_pss_kb,
+            .peak_private_dirty_kb = metadata.peak_private_dirty_kb,
             .blkio_delay_s = metadata.blkio_delay_s,
             .sampled = metadata.sampled,
+            .initial_rss_kb = metadata.initial_rss_kb,
+            .initial_set = metadata.initial_set,
+            .initial_pss_kb = metadata.initial_pss_kb,
+            .initial_pss_set = metadata.initial_pss_set,
         },
         .io = metadata.io,
+        .io_valid = metadata.io_valid,
         .schedstat = if (metadata.has_schedstat) .{
             .running_ns = metadata.sched_running_ns,
             .runqueue_wait_ns = metadata.sched_wait_ns,
@@ -2157,23 +2333,25 @@ fn makeRow(
     try setFmt(&row, allocator, .minor_pf, "{d}", .{result.usage.minor_faults});
     try setFmt(&row, allocator, .fs_in_bytes, "{d}", .{result.usage.input_blocks * 512});
     try setFmt(&row, allocator, .fs_out_bytes, "{d}", .{result.usage.output_blocks * 512});
-    const io_value = result.io;
-    const fs_in_bytes: u64 = @intCast(result.usage.input_blocks * 512);
-    try setFmt(&row, allocator, .rchar_bytes, "{d}", .{io_value.rchar});
-    try setFmt(&row, allocator, .wchar_bytes, "{d}", .{io_value.wchar});
-    try setFmt(&row, allocator, .syscr, "{d}", .{io_value.syscr});
-    try setFmt(&row, allocator, .syscw, "{d}", .{io_value.syscw});
-    try setFmt(&row, allocator, .avg_read_bytes, "{d:.1}", .{if (io_value.syscr > 0) @as(f64, @floatFromInt(io_value.rchar)) / @as(f64, @floatFromInt(io_value.syscr)) else 0.0});
-    try setFmt(&row, allocator, .avg_write_bytes, "{d:.1}", .{if (io_value.syscw > 0) @as(f64, @floatFromInt(io_value.wchar)) / @as(f64, @floatFromInt(io_value.syscw)) else 0.0});
-    try setFmt(&row, allocator, .phys_read_bytes, "{d}", .{io_value.read_bytes});
-    try setFmt(&row, allocator, .phys_write_bytes, "{d}", .{io_value.write_bytes});
-    try setFmt(&row, allocator, .cancelled_write_bytes, "{d}", .{io_value.cancelled_write_bytes});
-    try setFmt(&row, allocator, .net_write_bytes, "{d}", .{io_value.write_bytes -| io_value.cancelled_write_bytes});
-    const hidden_read = if (@max(io_value.read_bytes, fs_in_bytes) > io_value.rchar)
-        @max(io_value.read_bytes, fs_in_bytes) - io_value.rchar
-    else
-        0;
-    try setFmt(&row, allocator, .mmap_hidden_read_bytes, "{d}", .{hidden_read});
+    if (result.io_valid) {
+        const io_value = result.io;
+        const fs_in_bytes: u64 = @intCast(result.usage.input_blocks * 512);
+        try setFmt(&row, allocator, .rchar_bytes, "{d}", .{io_value.rchar});
+        try setFmt(&row, allocator, .wchar_bytes, "{d}", .{io_value.wchar});
+        try setFmt(&row, allocator, .syscr, "{d}", .{io_value.syscr});
+        try setFmt(&row, allocator, .syscw, "{d}", .{io_value.syscw});
+        try setFmt(&row, allocator, .avg_read_bytes, "{d:.1}", .{if (io_value.syscr > 0) @as(f64, @floatFromInt(io_value.rchar)) / @as(f64, @floatFromInt(io_value.syscr)) else 0.0});
+        try setFmt(&row, allocator, .avg_write_bytes, "{d:.1}", .{if (io_value.syscw > 0) @as(f64, @floatFromInt(io_value.wchar)) / @as(f64, @floatFromInt(io_value.syscw)) else 0.0});
+        try setFmt(&row, allocator, .phys_read_bytes, "{d}", .{io_value.read_bytes});
+        try setFmt(&row, allocator, .phys_write_bytes, "{d}", .{io_value.write_bytes});
+        try setFmt(&row, allocator, .cancelled_write_bytes, "{d}", .{io_value.cancelled_write_bytes});
+        try setFmt(&row, allocator, .net_write_bytes, "{d}", .{io_value.write_bytes -| io_value.cancelled_write_bytes});
+        const hidden_read = if (@max(io_value.read_bytes, fs_in_bytes) > io_value.rchar)
+            @max(io_value.read_bytes, fs_in_bytes) - io_value.rchar
+        else
+            0;
+        try setFmt(&row, allocator, .mmap_hidden_read_bytes, "{d}", .{hidden_read});
+    }
     row.set(.command, command_text);
     // New efficiency and scheduling metrics.
     if (work_units) |wu| {
@@ -2194,7 +2372,9 @@ fn makeRow(
         try setFmt(&row, allocator, .thread_cpu_us, "{d}", .{tcpu});
     }
     try setFmt(&row, allocator, .vm_swap_kb, "{d}", .{result.vm_swap_kb});
-    try setFmt(&row, allocator, .memory_growth_kb, "{d}", .{result.sample.memoryGrowthKb()});
+    if (result.sample.memoryGrowthKb()) |growth| {
+        try setFmt(&row, allocator, .memory_growth_kb, "{d}", .{growth});
+    }
     return row;
 }
 
@@ -2483,12 +2663,20 @@ fn printWorkEfficiency(result: *const IsolatedResult, work_units: u64, work_unit
     const wu = @as(f64, @floatFromInt(work_units));
     const wall_s = @as(f64, @floatFromInt(result.wall_ns)) / std.time.ns_per_s;
     const cpu_s = @as(f64, @floatFromInt(result.usage.user_us + result.usage.system_us)) / 1_000_000.0;
-    const io_bytes = @as(f64, @floatFromInt(result.io.rchar + result.io.wchar));
-
     const throughput = wu / wall_s;
     const cpu_per_op = cpu_s / wu;
-    const io_per_op = io_bytes / wu;
 
+    if (!result.io_valid) {
+        perfkit_output.print("  [{s}] throughput: {d:.2} {s}/s, CPU/op: {d:.6} s, I/O/op: N/A\n", .{
+            work_unit,
+            throughput,
+            work_unit,
+            cpu_per_op,
+        });
+        return;
+    }
+    const io_bytes = @as(f64, @floatFromInt(result.io.rchar + result.io.wchar));
+    const io_per_op = io_bytes / wu;
     perfkit_output.print("  [{s}] throughput: {d:.2} {s}/s, CPU/op: {d:.6} s, I/O/op: {d:.1} B\n", .{
         work_unit,
         throughput,
@@ -2516,17 +2704,20 @@ fn printExtraMetrics(result: *const IsolatedResult, options: perfkit_cli.Collect
             ss.sched_count,
         });
     }
-    if (calculateSyscallsPerSec(result.io.syscr, result.io.syscw, result.wall_ns)) |sps| {
-        perfkit_output.print("  Syscalls/s: read {d:.2}/s, write {d:.2}/s\n", .{ sps.read, sps.write });
+    if (result.io_valid) {
+        if (calculateSyscallsPerSec(result.io.syscr, result.io.syscw, result.wall_ns)) |sps| {
+            perfkit_output.print("  Syscalls/s: read {d:.2}/s, write {d:.2}/s\n", .{ sps.read, sps.write });
+        }
     }
     if (options.work_units) |wu| {
         printWorkEfficiency(result, wu, options.work_unit orelse "op");
     }
     if (result.sample.sampled) {
-        const growth = result.sample.memoryGrowthKb();
-        if (growth != 0) {
-            const growth_sign: []const u8 = if (growth > 0) "+" else "";
-            perfkit_output.print("  memory growth: {s}{d} KiB\n", .{ growth_sign, growth });
+        if (result.sample.memoryGrowthKb()) |growth| {
+            if (growth != 0) {
+                const growth_sign: []const u8 = if (growth > 0) "+" else "";
+                perfkit_output.print("  memory growth: {s}{d} KiB\n", .{ growth_sign, growth });
+            }
         }
     }
     if (result.vm_swap_kb > 0) {
@@ -2594,7 +2785,7 @@ fn runOne(
     if (strace_path) |path| {
         var strace_result = try perfkit_strace.readStrace(allocator, path);
         defer strace_result.deinit();
-        try setStraceFields(&row, allocator, &strace_result, options.strace_wall);
+        try setStraceFields(&row, allocator, &strace_result, options.strace_wall or options.strace_detail);
         if (options.full_report) printFullReport(&row, &strace_result);
     }
     if (options.full_report and strace_path == null) printFullReport(&row, null);
@@ -2613,12 +2804,19 @@ fn runOne(
         });
         if (options.verbose) {
             const cpu_s = @as(f64, @floatFromInt(result.usage.user_us + result.usage.system_us)) / 1_000_000.0;
-            perfkit_output.print("  user+sys: {d:.4} s, max RSS: {d} KiB, rchar: {d} B, wchar: {d} B\n", .{
-                cpu_s,
-                result.usage.max_rss_kb,
-                result.io.rchar,
-                result.io.wchar,
-            });
+            if (result.io_valid) {
+                perfkit_output.print("  user+sys: {d:.4} s, max RSS: {d} KiB, rchar: {d} B, wchar: {d} B\n", .{
+                    cpu_s,
+                    result.usage.max_rss_kb,
+                    result.io.rchar,
+                    result.io.wchar,
+                });
+            } else {
+                perfkit_output.print("  user+sys: {d:.4} s, max RSS: {d} KiB, rchar: N/A, wchar: N/A\n", .{
+                    cpu_s,
+                    result.usage.max_rss_kb,
+                });
+            }
             if (result.sample.sampled) {
                 perfkit_output.print("  peak RssFile: {d} KiB, peak VMA: {d}, blkio delay: {d:.4} s\n", .{
                     result.sample.peak_rss_file_kb,
@@ -2840,6 +3038,9 @@ const TickEntry = struct { tid: u64, ticks: u64 };
 const PidSample = struct {
     rss_file_kb: u64 = 0,
     rss_anon_kb: u64 = 0,
+    rss_total_kb: u64 = 0,
+    max_rss_file_kb: u64 = 0,
+    max_rss_anon_kb: u64 = 0,
     vma_count: u64 = 0,
 };
 
@@ -2890,15 +3091,11 @@ pub const Sample = struct {
         self.initial_pss_set = true;
     }
 
-    /// Compute memory growth in KiB (peak - initial). Prefers PSS (from smaps)
-    /// for accurate shared-page attribution, falls back to RssFile+RssAnon.
-    pub fn memoryGrowthKb(self: *const Sample) i64 {
-        if (self.initial_pss_set and self.peak_pss_kb > 0) {
-            return @as(i64, @intCast(self.peak_pss_kb)) - @as(i64, @intCast(self.initial_pss_kb));
-        }
-        if (!self.initial_set) return 0;
-        const peak = self.peak_rss_file_kb + self.peak_rss_anon_kb;
-        return @as(i64, @intCast(peak)) - @as(i64, @intCast(self.initial_rss_kb));
+    /// Compute memory growth only from a complete PSS sample pair. RSS sums
+    /// double-count shared pages and are not a valid fallback for tree-wide growth.
+    pub fn memoryGrowthKb(self: *const Sample) ?i64 {
+        if (!self.initial_pss_set or self.peak_pss_kb == 0) return null;
+        return @as(i64, @intCast(self.peak_pss_kb)) - @as(i64, @intCast(self.initial_pss_kb));
     }
 
     pub fn deinit(self: *Sample, allocator: std.mem.Allocator) void {
@@ -2946,7 +3143,10 @@ fn readPidSample(allocator: std.mem.Allocator, pid: perfkit_proc.Pid) !PidSample
         if (file != null and anon != null) {
             result.rss_file_kb = file.?;
             result.rss_anon_kb = anon.?;
+            result.rss_total_kb = file.? + anon.?;
             have_rss_split = true;
+        } else if (metric(data, "VmRSS:") != null) {
+            result.rss_total_kb = metric(data, "VmRSS:").?;
         }
     } else |_| {}
 
@@ -2958,12 +3158,10 @@ fn readPidSample(allocator: std.mem.Allocator, pid: perfkit_proc.Pid) !PidSample
             var fields = std.mem.tokenizeAny(u8, data, " \t\r\n");
             _ = fields.next();
             const resident_text = fields.next() orelse return result;
-            const shared_text = fields.next() orelse return result;
             const resident = std.fmt.parseInt(u64, resident_text, 10) catch return result;
-            const shared = std.fmt.parseInt(u64, shared_text, 10) catch return result;
-            const page_kb = pageSizeKb();
-            result.rss_file_kb = shared * page_kb;
-            if (resident >= shared) result.rss_anon_kb = (resident - shared) * page_kb;
+            // statm shared includes shared anonymous pages; do not mislabel it
+            // as file-backed RSS or derive RssAnon by subtraction.
+            result.rss_total_kb = resident * pageSizeKb();
         } else |_| {}
     }
 
@@ -2976,11 +3174,18 @@ fn readPidSample(allocator: std.mem.Allocator, pid: perfkit_proc.Pid) !PidSample
     return result;
 }
 
-fn addPidSample(allocator: std.mem.Allocator, pid: perfkit_proc.Pid, total: *PidSample) !void {
-    const one = try readPidSample(allocator, pid);
+fn mergePidSample(total: *PidSample, one: PidSample) void {
     total.rss_file_kb += one.rss_file_kb;
     total.rss_anon_kb += one.rss_anon_kb;
+    total.rss_total_kb += one.rss_total_kb;
+    total.max_rss_file_kb = @max(total.max_rss_file_kb, one.rss_file_kb);
+    total.max_rss_anon_kb = @max(total.max_rss_anon_kb, one.rss_anon_kb);
     total.vma_count += one.vma_count;
+}
+
+fn addPidSample(allocator: std.mem.Allocator, pid: perfkit_proc.Pid, total: *PidSample) !void {
+    const one = try readPidSample(allocator, pid);
+    mergePidSample(total, one);
 }
 
 fn sampleThreadTicks(allocator: std.mem.Allocator, pid: perfkit_proc.Pid, sample: *Sample) !void {
@@ -3001,52 +3206,47 @@ fn sampleThreadTicks(allocator: std.mem.Allocator, pid: perfkit_proc.Pid, sample
 
 pub fn sampleTree(allocator: std.mem.Allocator, executor_pid: perfkit_proc.Pid, target_pid: perfkit_proc.Pid, sample: *Sample) !void {
     _ = executor_pid; // Sampling scope is target process tree + process group, not executor descendants.
-    var pids: std.ArrayList(perfkit_proc.Pid) = .empty;
-    defer pids.deinit(allocator);
-    try pids.append(allocator, target_pid);
-
-    // Add target's descendants (the target process tree).
-    const descendants = try perfkit_proc.findDescendants(allocator, target_pid);
-    defer allocator.free(descendants);
-    for (descendants) |pid| {
-        if (pid != target_pid) try pids.append(allocator, pid);
-    }
-
-    // Add process group members of the target (if target is a group leader).
-    if (perfkit_proc.readIdentity(target_pid)) |identity| {
-        if (identity.pgid == target_pid) {
-            const group = try perfkit_proc.processGroupPids(allocator, identity.pgid);
-            defer allocator.free(group);
-            for (group) |pid| {
-                if (pid != target_pid) {
-                    var already = false;
-                    for (pids.items) |existing| {
-                        if (existing == pid) {
-                            already = true;
-                            break;
-                        }
-                    }
-                    if (!already) try pids.append(allocator, pid);
-                }
-            }
-        }
-    }
+    const pids = try collectTargetPids(allocator, target_pid, sample.exclude_pid);
+    defer allocator.free(pids);
 
     var total = PidSample{};
-    for (pids.items) |pid| {
-        if (pid == sample.exclude_pid) continue;
+    var total_pss: u64 = 0;
+    var total_private_dirty: u64 = 0;
+    var have_pss = false;
+    var pss_complete = true;
+    for (pids) |pid| {
         try addPidSample(allocator, pid, &total);
         try sampleThreadTicks(allocator, pid, sample);
+        if (readSmaps(allocator, pid)) |smaps| {
+            total_pss += smaps.pss_kb;
+            total_private_dirty += smaps.private_dirty_kb;
+            have_pss = true;
+        } else {
+            pss_complete = false;
+        }
     }
-    // Record initial RSS on first non-zero sample for memory growth tracking.
-    if (!sample.initial_set and (total.rss_file_kb != 0 or total.rss_anon_kb != 0)) {
-        sample.recordInitialRss(total.rss_file_kb, total.rss_anon_kb);
+    // Keep per-process maxima rather than summing shared RSS across the tree.
+    if (!sample.initial_set and (total.max_rss_file_kb != 0 or total.max_rss_anon_kb != 0)) {
+        sample.recordInitialRss(total.max_rss_file_kb, total.max_rss_anon_kb);
     }
-    sample.peak_rss_file_kb = @max(sample.peak_rss_file_kb, total.rss_file_kb);
-    sample.peak_rss_anon_kb = @max(sample.peak_rss_anon_kb, total.rss_anon_kb);
+    sample.peak_rss_file_kb = @max(sample.peak_rss_file_kb, total.max_rss_file_kb);
+    sample.peak_rss_anon_kb = @max(sample.peak_rss_anon_kb, total.max_rss_anon_kb);
     sample.peak_vma_count = @max(sample.peak_vma_count, total.vma_count);
+    if (have_pss and pss_complete) {
+        if (!sample.initial_pss_set) sample.recordInitialPss(total_pss);
+        sample.peak_pss_kb = @max(sample.peak_pss_kb, total_pss);
+        sample.peak_private_dirty_kb = @max(sample.peak_private_dirty_kb, total_private_dirty);
+    }
     sample.updateBlockDelay();
-    if (total.vma_count != 0 or total.rss_file_kb != 0 or total.rss_anon_kb != 0 or sample.tick_entries.items.len != 0) sample.sampled = true;
+    if (total.vma_count != 0 or total.rss_total_kb != 0 or total.rss_file_kb != 0 or total.rss_anon_kb != 0 or sample.tick_entries.items.len != 0) sample.sampled = true;
+}
+
+test "pid sample peaks use per-process maxima" {
+    var total = PidSample{};
+    mergePidSample(&total, .{ .rss_file_kb = 100, .rss_anon_kb = 50, .rss_total_kb = 150 });
+    mergePidSample(&total, .{ .rss_file_kb = 80, .rss_anon_kb = 70, .rss_total_kb = 150 });
+    try std.testing.expectEqual(@as(u64, 100), total.max_rss_file_kb);
+    try std.testing.expectEqual(@as(u64, 70), total.max_rss_anon_kb);
 }
 
 test "proc metric parser" {
@@ -3161,49 +3361,42 @@ test "readSmaps reads PSS and Private Dirty from current process" {
     }
 }
 
-test "Sample memory growth prefers PSS over RSS sum" {
+test "Sample memory growth requires complete PSS" {
     var sample = Sample{};
     defer sample.deinit(std.testing.allocator);
 
-    // Without PSS, falls back to RSS sum
-    sample.recordInitialRss(1000, 500); // 1500 KiB
+    // RSS sums are not a shared-page-safe fallback.
+    sample.recordInitialRss(1000, 500);
     sample.peak_rss_file_kb = 2000;
-    sample.peak_rss_anon_kb = 1000; // 3000 KiB
-    try std.testing.expectEqual(@as(i64, 1500), sample.memoryGrowthKb());
+    sample.peak_rss_anon_kb = 1000;
+    try std.testing.expectEqual(@as(?i64, null), sample.memoryGrowthKb());
 
-    // With PSS, prefers PSS-based calculation
     var sample2 = Sample{};
     defer sample2.deinit(std.testing.allocator);
-    sample2.recordInitialPss(800); // initial PSS
-    sample2.peak_pss_kb = 1500; // peak PSS
-    try std.testing.expectEqual(@as(i64, 700), sample2.memoryGrowthKb()); // 1500 - 800
+    sample2.recordInitialPss(800);
+    sample2.peak_pss_kb = 1500;
+    try std.testing.expectEqual(@as(?i64, 700), sample2.memoryGrowthKb());
 
-    // PSS takes precedence over RSS sum
     sample2.recordInitialRss(1000, 500);
     sample2.peak_rss_file_kb = 3000;
     sample2.peak_rss_anon_kb = 2000;
-    // Should still use PSS: 1500 - 800 = 700, not RSS: 5000 - 1500 = 3500
-    try std.testing.expectEqual(@as(i64, 700), sample2.memoryGrowthKb());
+    try std.testing.expectEqual(@as(?i64, 700), sample2.memoryGrowthKb());
 }
 
 test "Sample memory growth tracking" {
     var sample = Sample{};
     defer sample.deinit(std.testing.allocator);
 
-    // Before any sample, growth should be 0
-    try std.testing.expectEqual(@as(i64, 0), sample.memoryGrowthKb());
+    try std.testing.expectEqual(@as(?i64, null), sample.memoryGrowthKb());
 
-    // Record initial RSS
-    sample.recordInitialRss(1000, 500); // 1500 KiB total
+    sample.recordInitialRss(1000, 500);
     try std.testing.expect(sample.initial_set);
     try std.testing.expectEqual(@as(u64, 1500), sample.initial_rss_kb);
 
-    // Simulate peak RSS growth
     sample.peak_rss_file_kb = 2000;
-    sample.peak_rss_anon_kb = 1000; // 3000 KiB total
-    try std.testing.expectEqual(@as(i64, 1500), sample.memoryGrowthKb()); // 3000 - 1500
+    sample.peak_rss_anon_kb = 1000;
+    try std.testing.expectEqual(@as(?i64, null), sample.memoryGrowthKb());
 
-    // Record initial RSS again should not change it
     sample.recordInitialRss(2000, 1000);
     try std.testing.expectEqual(@as(u64, 1500), sample.initial_rss_kb);
 }
@@ -3233,6 +3426,10 @@ test "calculateSyscallsPerSec computes read/write syscalls per second correctly"
     const sps3 = calculateSyscallsPerSec(0, 0, std.time.ns_per_s).?;
     try std.testing.expectEqual(@as(f64, 0), sps3.read);
     try std.testing.expectEqual(@as(f64, 0), sps3.write);
+}
+
+test "target tree IO rejects missing process snapshots" {
+    try std.testing.expectError(error.ProcfsReadFailed, readTargetTreeIo(std.testing.allocator, -1, 0));
 }
 
 test "readDiskstats reads device-level disk statistics" {
@@ -3580,6 +3777,20 @@ pub fn parseStraceDetail(allocator: std.mem.Allocator, input: []const u8) !Strac
     return result;
 }
 
+fn hasStraceDurationMarker(input: []const u8) bool {
+    var i: usize = 0;
+    while (i + 3 < input.len) : (i += 1) {
+        if (input[i] != '<' or !std.ascii.isDigit(input[i + 1])) continue;
+        var j = i + 1;
+        while (j < input.len and std.ascii.isDigit(input[j])) : (j += 1) {}
+        if (j >= input.len or input[j] != '.') continue;
+        j += 1;
+        while (j < input.len and std.ascii.isDigit(input[j])) : (j += 1) {}
+        if (j < input.len and input[j] == '>') return true;
+    }
+    return false;
+}
+
 pub fn readStrace(allocator: std.mem.Allocator, path: []const u8) !StraceResult {
     const input = io.readFileAlloc(allocator, path) catch |err| switch (err) {
         error.FileNotFound => return StraceResult{ .entries = std.StringHashMap(Entry).init(allocator) },
@@ -3587,9 +3798,7 @@ pub fn readStrace(allocator: std.mem.Allocator, path: []const u8) !StraceResult 
     };
     defer allocator.free(input);
     // Auto-detect format: strace -T output contains <duration> markers.
-    if (std.mem.indexOf(u8, input, "<0.") != null or std.mem.indexOf(u8, input, "<1.") != null) {
-        return parseStraceDetail(allocator, input);
-    }
+    if (hasStraceDurationMarker(input)) return parseStraceDetail(allocator, input);
     return parseStrace(allocator, input);
 }
 
@@ -3605,4 +3814,10 @@ test "strace summary parser" {
     try std.testing.expectEqual(@as(u64, 1000), read_entry.calls);
     try std.testing.expectEqual(@as(u64, 2), read_entry.errors);
     try std.testing.expectEqual(@as(u64, 100), result.get("mmap").?.calls);
+}
+
+test "strace duration detection handles multi-second values" {
+    try std.testing.expect(hasStraceDurationMarker("read(1, \"x\", 1) = 1 <2.000000>"));
+    try std.testing.expect(hasStraceDurationMarker("read(1, \"x\", 1) = 1 <10.25>"));
+    try std.testing.expect(!hasStraceDurationMarker("time seconds usecs/call calls errors"));
 }

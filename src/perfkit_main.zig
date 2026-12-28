@@ -5,6 +5,39 @@ const perfkit_cli = @import("perfkit_data.zig");
 const perfkit_report = @import("perfkit_analysis.zig");
 const perfkit_meta = @import("perfkit_data.zig");
 
+fn optionTakesValue(arg: []const u8) bool {
+    const options = [_][]const u8{
+        "-t",     "--tag",       "-n",           "--repeat",    "--warmup",          "--timeout",     "-o",         "--csv",
+        "--pin",  "--sample-ms", "--work-units", "--work-unit", "--a",               "--b",           "--tag-a",    "--tag-b",
+        "--base", "--target",    "--format",     "--meta-file", "--target-pid-file", "--perf-events", "--perf-log", "--timeout-ms",
+    };
+    for (options) |option| {
+        if (std.mem.eql(u8, arg, option)) return true;
+    }
+    return false;
+}
+
+fn helpRequested(args: []const []const u8) bool {
+    var skip_value = false;
+    for (args) |arg| {
+        if (skip_value) {
+            skip_value = false;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--")) break;
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return true;
+        if (optionTakesValue(arg)) skip_value = true;
+    }
+    return false;
+}
+
+fn knownSubcommand(command: []const u8) bool {
+    return std.mem.eql(u8, command, "run") or
+        std.mem.eql(u8, command, "compare") or
+        std.mem.eql(u8, command, "analyze") or
+        std.mem.eql(u8, command, "_exec");
+}
+
 pub fn main(init: std.process.Init) !void {
     const raw_args = try init.minimal.args.toSlice(init.arena.allocator());
     const args = try init.arena.allocator().alloc([]const u8, raw_args.len);
@@ -20,12 +53,9 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    for (args[2..]) |arg| {
-        if (std.mem.eql(u8, arg, "--")) break;
-        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            printSubcommandHelp(args[1]);
-            return;
-        }
+    if (knownSubcommand(args[1]) and helpRequested(args[2..])) {
+        printSubcommandHelp(args[1]);
+        return;
     }
 
     if (std.mem.eql(u8, args[1], "run")) {
@@ -53,7 +83,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, args[1], "_exec")) {
         const options = try perfkit_cli.parseExec(args[2..]);
-        const result = try perfkit_runner.executeIsolated(init.arena.allocator(), options.command, .{
+        var result = try perfkit_runner.executeIsolated(init.arena.allocator(), options.command, .{
             .timeout_ms = options.timeout_ms,
             .quiet = options.quiet_cmd,
             .target_pid_file = options.target_pid_file,
@@ -61,6 +91,7 @@ pub fn main(init: std.process.Init) !void {
             .perf_events = options.perf_events,
             .perf_log = if (options.perf_log.len == 0) null else options.perf_log,
         });
+        defer result.sample.deinit(init.arena.allocator());
         try perfkit_meta.writeMeta(options.meta_file, .{
             .wall_ns = result.wall_ns,
             .exit_code = result.exit_code,
@@ -81,9 +112,16 @@ pub fn main(init: std.process.Init) !void {
             .peak_rss_file_kb = result.sample.peak_rss_file_kb,
             .peak_rss_anon_kb = result.sample.peak_rss_anon_kb,
             .peak_vma_count = result.sample.peak_vma_count,
+            .peak_pss_kb = result.sample.peak_pss_kb,
+            .peak_private_dirty_kb = result.sample.peak_private_dirty_kb,
             .blkio_delay_s = result.sample.blkio_delay_s,
             .sampled = result.sample.sampled,
+            .initial_rss_kb = result.sample.initial_rss_kb,
+            .initial_set = result.sample.initial_set,
+            .initial_pss_kb = result.sample.initial_pss_kb,
+            .initial_pss_set = result.sample.initial_pss_set,
             .io = result.io,
+            .io_valid = result.io_valid,
             .sched_running_ns = if (result.schedstat) |ss| ss.running_ns else 0,
             .sched_wait_ns = if (result.schedstat) |ss| ss.runqueue_wait_ns else 0,
             .sched_count = if (result.schedstat) |ss| ss.sched_count else 0,
@@ -175,6 +213,17 @@ fn printHelp() void {
         \\  perfkit analyze <csv-file> [options]
         \\
     , .{});
+}
+
+test "help preprocessing ignores option values" {
+    const option_value = [_][]const u8{ "--tag", "--help", "--", "/bin/true" };
+    try std.testing.expect(!helpRequested(&option_value));
+    const equals_value = [_][]const u8{ "--tag=--help", "--", "/bin/true" };
+    try std.testing.expect(!helpRequested(&equals_value));
+    const direct = [_][]const u8{"--help"};
+    try std.testing.expect(helpRequested(&direct));
+    try std.testing.expect(knownSubcommand("run"));
+    try std.testing.expect(!knownSubcommand("unknown"));
 }
 
 test "help smoke" {
